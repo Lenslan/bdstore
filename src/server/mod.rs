@@ -4,8 +4,8 @@ pub mod ui;
 
 use crate::config::ServeConfig;
 use crate::error::AppError;
-use crate::index::FileIndex;
-use crate::storage::CasStorage;
+use crate::index::{FileIndex, IndexStats};
+use crate::storage::{CasStorage, FileMeta};
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{AUTHORIZATION, HOST};
 use axum::http::HeaderMap;
@@ -14,6 +14,8 @@ use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::Router;
 use chrono::Utc;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tower_http::cors::CorsLayer;
@@ -35,22 +37,31 @@ pub struct AppState {
     pub max_upload_bytes: Option<u64>,
     pub reindexing: AtomicBool,
     pub reindex_info: Mutex<ReindexInfo>,
+    pub reindex_mutations: Mutex<Option<HashMap<String, Option<FileMeta>>>>,
 }
 
-struct ReindexingResetGuard<'a>(&'a AtomicBool);
+struct ReindexingResetGuard<'a> {
+    reindexing: &'a AtomicBool,
+    reindex_mutations: &'a Mutex<Option<HashMap<String, Option<FileMeta>>>>,
+}
 
 impl Drop for ReindexingResetGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        let mut guard = self
+            .reindex_mutations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        drop(guard);
+        self.reindexing.store(false, Ordering::SeqCst);
     }
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for (&x, &y) in ha.iter().zip(hb.iter()) {
         diff |= x ^ y;
     }
     std::hint::black_box(diff) == 0
@@ -69,7 +80,13 @@ impl AppState {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.eq_ignore_ascii_case("https") {
+                    "https"
+                } else {
+                    "http"
+                }
+            })
             .unwrap_or("http");
         let host = headers
             .get(HOST)
@@ -80,6 +97,56 @@ impl AppState {
         format!("{proto}://{host}")
     }
 
+    pub async fn index_get(&self, hash: String) -> Result<Option<FileMeta>, AppError> {
+        let index = self.index.clone();
+        tokio::task::spawn_blocking(move || index.get(&hash))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    pub async fn index_upsert(&self, meta: FileMeta) -> Result<(), AppError> {
+        let index = self.index.clone();
+        tokio::task::spawn_blocking(move || index.upsert(&meta))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    pub async fn index_delete(&self, hash: String) -> Result<bool, AppError> {
+        let index = self.index.clone();
+        tokio::task::spawn_blocking(move || index.delete(&hash))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    pub async fn index_list(
+        &self,
+        query: Option<String>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<(Vec<FileMeta>, u64), AppError> {
+        let index = self.index.clone();
+        tokio::task::spawn_blocking(move || index.list(query.as_deref(), limit, offset))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    pub async fn index_stats(&self) -> Result<IndexStats, AppError> {
+        let index = self.index.clone();
+        tokio::task::spawn_blocking(move || index.stats())
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    pub fn record_reindex_mutation(&self, hash: String, meta: Option<FileMeta>) {
+        let mut guard = self
+            .reindex_mutations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_mut() {
+            map.insert(hash, meta);
+        }
+    }
+
     pub fn spawn_reindex(self: &Arc<Self>) -> bool {
         if self
             .reindexing
@@ -88,15 +155,46 @@ impl AppState {
         {
             return false;
         }
+        {
+            let mut guard = self
+                .reindex_mutations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(HashMap::new());
+        }
         let state = Arc::clone(self);
         tokio::spawn(async move {
-            let _reset_guard = ReindexingResetGuard(&state.reindexing);
+            let _reset_guard = ReindexingResetGuard {
+                reindexing: &state.reindexing,
+                reindex_mutations: &state.reindex_mutations,
+            };
             let res = async {
                 let items = state.storage.scan_all().await?;
-                let index = state.index.clone();
-                let count = tokio::task::spawn_blocking(move || index.replace_all(&items))
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))??;
+                let state_for_blocking = Arc::clone(&state);
+                let count = tokio::task::spawn_blocking(move || {
+                    let base_count = state_for_blocking.index.replace_all(&items)?;
+                    let mut guard = state_for_blocking
+                        .reindex_mutations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mutations = guard.take().unwrap_or_default();
+                    if mutations.is_empty() {
+                        return Ok::<usize, AppError>(base_count);
+                    }
+                    for (hash, opt_meta) in mutations {
+                        match opt_meta {
+                            Some(meta) => state_for_blocking.index.upsert(&meta)?,
+                            None => {
+                                let _ = state_for_blocking.index.delete(&hash)?;
+                            }
+                        }
+                    }
+                    drop(guard);
+                    let stats = state_for_blocking.index.stats()?;
+                    Ok::<usize, AppError>(stats.total_files as usize)
+                })
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))??;
                 Ok::<usize, AppError>(count)
             }
             .await;
@@ -133,7 +231,9 @@ async fn require_token(
             .headers()
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|h| h.strip_prefix("Bearer "));
+            .and_then(|h| h.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token);
         match provided {
             Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => {}
             _ => return Err(AppError::Unauthorized),
@@ -187,7 +287,10 @@ pub async fn init_app_state(cfg: &ServeConfig) -> Result<Arc<AppState>, AppError
         );
     }
 
-    let index = FileIndex::open(&cfg.data_dir.join("index.db"))?;
+    let db_path = cfg.data_dir.join("index.db");
+    let index = tokio::task::spawn_blocking(move || FileIndex::open(&db_path))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
     let public_url = cfg
         .public_url
         .as_deref()
@@ -208,9 +311,10 @@ pub async fn init_app_state(cfg: &ServeConfig) -> Result<Arc<AppState>, AppError
         max_upload_bytes: cfg.max_upload_bytes,
         reindexing: AtomicBool::new(false),
         reindex_info: Mutex::new(ReindexInfo::default()),
+        reindex_mutations: Mutex::new(None),
     });
 
-    if state.storage.is_mount_ready().await && state.index.stats()?.total_files == 0 {
+    if state.storage.is_mount_ready().await && state.index_stats().await?.total_files == 0 {
         info!("local index is empty on mounted storage; triggering background reindex");
         state.spawn_reindex();
     }
@@ -224,7 +328,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::header::{
         ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE,
+        CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, X_CONTENT_TYPE_OPTIONS,
     };
     use axum::http::{HeaderValue, Method, StatusCode};
     use http_body_util::BodyExt;
@@ -243,6 +347,7 @@ mod tests {
             max_upload_bytes: None,
             reindexing: AtomicBool::new(false),
             reindex_info: Mutex::new(ReindexInfo::default()),
+            reindex_mutations: Mutex::new(None),
         };
         (dir, state)
     }
@@ -268,6 +373,29 @@ mod tests {
         assert_eq!(
             without_public.resolve_base_url(&headers),
             "https://internal:8080"
+        );
+
+        // Normalizes uppercase HTTPS -> https
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("HTTPS"));
+        assert_eq!(
+            without_public.resolve_base_url(&headers),
+            "https://internal:8080"
+        );
+
+        // Rejects malicious or non-http(s) schemes by falling back to http
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("javascript"));
+        assert_eq!(
+            without_public.resolve_base_url(&headers),
+            "http://internal:8080"
+        );
+
+        headers.insert(
+            "x-forwarded-proto",
+            HeaderValue::from_static("javascript, https"),
+        );
+        assert_eq!(
+            without_public.resolve_base_url(&headers),
+            "http://internal:8080"
         );
 
         let empty_headers = HeaderMap::new();
@@ -309,7 +437,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        // Protected /api/status fails without token or with wrong token
+        // Protected /api/status fails without token or with wrong token or wrong scheme
         let res = app
             .clone()
             .oneshot(
@@ -335,19 +463,34 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-        // Protected /api/status succeeds with valid Bearer token
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
-                    .header(AUTHORIZATION, "Bearer top-secret")
+                    .header(AUTHORIZATION, "Basic top-secret")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Protected /api/status succeeds with valid Bearer token (case-insensitive scheme)
+        for header_val in ["Bearer top-secret", "bearer top-secret", "BEARER top-secret"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/status")
+                        .header(AUTHORIZATION, header_val)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "failed for header: {header_val}");
+        }
     }
 
     #[tokio::test]
@@ -384,7 +527,24 @@ mod tests {
         assert_eq!(uploaded.deduplicated, Some(false));
         assert!(uploaded.url.ends_with("/architecture.png"));
 
-        // Partial Range request returns 206 with exact slice
+        // Full GET /f/:hash returns 200 with nosniff and sandbox CSP headers
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/f/{}", uploaded.hash))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        assert_eq!(res.headers().get(CONTENT_SECURITY_POLICY).unwrap(), "sandbox");
+        let full = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&full[..], b"0123456789abcdef");
+
+        // Partial Range request returns 206 with exact slice and security headers
         let res = app
             .clone()
             .oneshot(
@@ -401,8 +561,32 @@ mod tests {
         assert_eq!(res.headers().get(CONTENT_LENGTH).unwrap(), "6");
         assert_eq!(res.headers().get(ACCEPT_RANGES).unwrap(), "bytes");
         assert_eq!(res.headers().get(CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(res.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        assert_eq!(res.headers().get(CONTENT_SECURITY_POLICY).unwrap(), "sandbox");
         let slice = res.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&slice[..], b"456789");
+
+        // Orphan blob (no index row and no .meta.json) ignores caller URL extension for MIME
+        state.index_delete(uploaded.hash.clone()).await.unwrap();
+        let meta_path = state.storage.meta_path(&uploaded.hash).unwrap();
+        std::fs::remove_file(&meta_path).unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/f/{}/evil.html", uploaded.hash))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(res.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        assert_eq!(res.headers().get(CONTENT_SECURITY_POLICY).unwrap(), "sandbox");
 
         // If-None-Match returns 304 Not Modified
         let res = app

@@ -1,11 +1,11 @@
 use crate::error::AppError;
 use crate::server::AppState;
-use crate::storage::{detect_mime, validate_hash};
+use crate::storage::{sanitize_filename, validate_hash};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ETAG, IF_NONE_MATCH, RANGE,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -189,21 +189,22 @@ async fn serve_file(
         }
     }
 
-    // Metadata fallback chain: SQLite -> netdisk .meta.json -> URL filename / hash defaults.
-    let meta = match state.index.get(&hash).ok().flatten() {
+    // Metadata fallback chain: SQLite -> netdisk .meta.json -> sanitized URL filename / hash defaults.
+    let meta = match state.index_get(hash.clone()).await.ok().flatten() {
         Some(m) => Some(m),
         None => state.storage.read_meta(&hash).await.ok(),
     };
 
-    let filename = meta
-        .as_ref()
-        .map(|m| m.filename.clone())
-        .or(url_filename)
-        .unwrap_or_else(|| hash.clone());
-    let mime = meta
-        .as_ref()
-        .map(|m| m.mime.clone())
-        .unwrap_or_else(|| detect_mime(&filename));
+    let (filename, mime) = match meta {
+        Some(m) => (m.filename, m.mime),
+        None => {
+            let name = match url_filename {
+                Some(raw) => sanitize_filename(&raw, &hash),
+                None => hash.clone(),
+            };
+            (name, "application/octet-stream".to_string())
+        }
+    };
     let content_type = HeaderValue::from_str(&mime)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
 
@@ -220,7 +221,9 @@ async fn serve_file(
         .header(CONTENT_DISPOSITION, disposition)
         .header(ETAG, etag_header)
         .header(CACHE_CONTROL, IMMUTABLE_CACHE_CONTROL)
-        .header(ACCEPT_RANGES, "bytes");
+        .header(ACCEPT_RANGES, "bytes")
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(CONTENT_SECURITY_POLICY, "sandbox");
 
     let response = match range_outcome {
         ByteRangeOutcome::Full => {

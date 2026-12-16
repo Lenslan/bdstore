@@ -1,7 +1,7 @@
 use crate::error::AppError;
 use crate::server::files::encode_url_filename;
 use crate::server::AppState;
-use crate::storage::{validate_hash, FileMeta};
+use crate::storage::{validate_hash, FileMeta, StagedFile};
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -94,7 +94,11 @@ pub async fn healthz(
     State(state): State<Arc<AppState>>,
 ) -> (StatusCode, Json<HealthResponse>) {
     let mount_ok = state.storage.is_mount_ready().await;
-    let indexed_files = state.index.stats().map(|s| s.total_files).unwrap_or(0);
+    let indexed_files = state
+        .index_stats()
+        .await
+        .map(|s| s.total_files)
+        .unwrap_or(0);
     let reindexing = state.reindexing.load(Ordering::SeqCst);
     let status = if mount_ok {
         StatusCode::OK
@@ -120,7 +124,7 @@ pub async fn get_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<StatusResponse>, AppError> {
     let mount_ok = state.storage.is_mount_ready().await;
-    let stats = state.index.stats()?;
+    let stats = state.index_stats().await?;
     let reindexing = state.reindexing.load(Ordering::SeqCst);
     let info = state
         .reindex_info
@@ -136,6 +140,32 @@ pub async fn get_status(
         last_reindex_at: info.last_finished_at,
         last_reindex_error: info.last_error,
     }))
+}
+
+async fn finalize_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    staged: StagedFile,
+    raw_name: &str,
+) -> Result<(StatusCode, Json<FileResponse>), AppError> {
+    let outcome = state.storage.commit_staged(staged, raw_name).await?;
+    state.record_reindex_mutation(outcome.meta.hash.clone(), Some(outcome.meta.clone()));
+    state.index_upsert(outcome.meta.clone()).await?;
+
+    let base_url = state.resolve_base_url(headers);
+    let status = if outcome.deduplicated {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((
+        status,
+        Json(FileResponse::from_meta(
+            outcome.meta,
+            &base_url,
+            Some(outcome.deduplicated),
+        )),
+    ))
 }
 
 pub async fn upload_multipart(
@@ -168,23 +198,7 @@ pub async fn upload_multipart(
             writer.write_chunk(&chunk).await?;
         }
         let staged = writer.finish().await?;
-        let outcome = state.storage.commit_staged(staged, &raw_name).await?;
-        state.index.upsert(&outcome.meta)?;
-
-        let base_url = state.resolve_base_url(&headers);
-        let status = if outcome.deduplicated {
-            StatusCode::OK
-        } else {
-            StatusCode::CREATED
-        };
-        return Ok((
-            status,
-            Json(FileResponse::from_meta(
-                outcome.meta,
-                &base_url,
-                Some(outcome.deduplicated),
-            )),
-        ));
+        return finalize_upload(&state, &headers, staged, &raw_name).await;
     }
 
     Err(AppError::BadRequest(
@@ -214,23 +228,7 @@ pub async fn upload_raw(
     }
 
     let staged = writer.finish().await?;
-    let outcome = state.storage.commit_staged(staged, &raw_name).await?;
-    state.index.upsert(&outcome.meta)?;
-
-    let base_url = state.resolve_base_url(&headers);
-    let status = if outcome.deduplicated {
-        StatusCode::OK
-    } else {
-        StatusCode::CREATED
-    };
-    Ok((
-        status,
-        Json(FileResponse::from_meta(
-            outcome.meta,
-            &base_url,
-            Some(outcome.deduplicated),
-        )),
-    ))
+    finalize_upload(&state, &headers, staged, &raw_name).await
 }
 
 pub async fn list_files(
@@ -240,7 +238,7 @@ pub async fn list_files(
 ) -> Result<Json<ListResponse>, AppError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0);
-    let (metas, total) = state.index.list(query.q.as_deref(), limit, offset)?;
+    let (metas, total) = state.index_list(query.q, limit, offset).await?;
     let base_url = state.resolve_base_url(&headers);
     let items = metas
         .into_iter()
@@ -260,7 +258,7 @@ pub async fn get_file_meta(
     Path(hash): Path<String>,
 ) -> Result<Json<FileResponse>, AppError> {
     validate_hash(&hash)?;
-    let meta = match state.index.get(&hash)? {
+    let meta = match state.index_get(hash.clone()).await? {
         Some(m) => m,
         None => match state.storage.read_meta(&hash).await {
             Ok(m) => m,
@@ -281,7 +279,8 @@ pub async fn delete_file(
 ) -> Result<Json<DeleteResponse>, AppError> {
     validate_hash(&hash)?;
     let removed_storage = state.storage.delete(&hash).await?;
-    let removed_index = state.index.delete(&hash)?;
+    state.record_reindex_mutation(hash.clone(), None);
+    let removed_index = state.index_delete(hash.clone()).await?;
     if !removed_storage && !removed_index {
         return Err(AppError::NotFound(hash));
     }
