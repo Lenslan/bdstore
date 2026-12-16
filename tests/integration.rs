@@ -1,18 +1,20 @@
 use bdstore::client::parse_filename_from_cd;
 use bdstore::config::ServeConfig;
 use bdstore::server::api::{
-    DeleteResponse, FileResponse, HealthResponse, ListResponse, StatusResponse,
+    DeleteResponse, FileResponse, HealthResponse, ListResponse, ReindexResponse, StatusResponse,
 };
-use bdstore::server::{build_router, init_app_state};
-use bdstore::storage::FORMAT_MARKER;
+use bdstore::server::{build_router, init_app_state, AppState};
+use bdstore::storage::{FileMeta, FORMAT_MARKER};
 use reqwest::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
     CONTENT_RANGE, CONTENT_SECURITY_POLICY, ETAG, IF_NONE_MATCH, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
 use reqwest::multipart::{Form, Part};
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use sha2::{Digest, Sha256};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -23,6 +25,7 @@ struct TestServer {
     base_url: String,
     shutdown_tx: Option<oneshot::Sender<()>>,
     handle: Option<JoinHandle<()>>,
+    state_weak: Weak<AppState>,
 }
 
 impl TestServer {
@@ -45,6 +48,7 @@ impl TestServer {
         let state = init_app_state(&cfg)
             .await
             .expect("failed to initialize app state");
+        let state_weak = Arc::downgrade(&state);
         let app = build_router(state);
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -65,6 +69,7 @@ impl TestServer {
             base_url: format!("http://{addr}"),
             shutdown_tx: Some(tx),
             handle: Some(handle),
+            state_weak,
         }
     }
 
@@ -78,6 +83,15 @@ impl TestServer {
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.state_weak.strong_count() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for AppState references to drop (remaining={})",
+                self.state_weak.strong_count()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -96,6 +110,7 @@ impl Drop for TestServer {
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
+        .timeout(Duration::from_secs(10))
         .build()
         .expect("failed to build reqwest client")
 }
@@ -105,11 +120,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn count_files_recursive(dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return 0,
+        Err(e) => panic!("failed to read directory {}: {e}", dir.display()),
     };
     let mut count = 0;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| {
+            panic!("failed to read directory entry in {}: {e}", dir.display())
+        });
         let path = entry.path();
         if path.is_dir() {
             count += count_files_recursive(&path);
@@ -123,12 +143,16 @@ fn count_files_recursive(dir: &Path) -> usize {
 async fn wait_for_reindex_idle(
     client: &reqwest::Client,
     server: &TestServer,
+    token: Option<&str>,
     expected_files: Option<u64>,
 ) -> StatusResponse {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let status: StatusResponse = client
-            .get(server.url("/api/status"))
+        let mut req = client.get(server.url("/api/status"));
+        if let Some(tok) = token {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let status: StatusResponse = req
             .send()
             .await
             .expect("GET /api/status failed")
@@ -163,6 +187,7 @@ async fn test_upload_dedup_download_range_etag_and_delete() {
     )
     .await;
     let client = http_client();
+    wait_for_reindex_idle(&client, &server, None, Some(0)).await;
 
     let payload = b"0123456789abcdef";
     let expected_hash = sha256_hex(payload);
@@ -352,6 +377,10 @@ async fn test_upload_dedup_download_range_etag_and_delete() {
     let deleted: DeleteResponse = del_resp.json().await.unwrap();
     assert!(deleted.deleted);
     assert_eq!(deleted.hash, expected_hash);
+    assert!(
+        !blob_path.exists() && !meta_path.exists(),
+        "expected blob and meta files to be deleted from disk"
+    );
 
     let del_again = client
         .delete(server.url(&format!("/api/files/{expected_hash}")))
@@ -396,88 +425,7 @@ async fn test_token_auth_protects_api_but_allows_direct_links() {
     )
     .await;
     let client = http_client();
-
-    // Missing token -> 401 on all protected API endpoints
-    assert_eq!(
-        client
-            .get(server.url("/api/files"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        client
-            .get(server.url("/api/status"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        client
-            .put(server.url("/api/files/raw"))
-            .body("unauth")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        client
-            .post(server.url("/api/reindex"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-
-    // Wrong token -> 401 on all protected API endpoints
-    assert_eq!(
-        client
-            .get(server.url("/api/files"))
-            .header(AUTHORIZATION, "Bearer wrongsecret")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        client
-            .get(server.url("/api/status"))
-            .header(AUTHORIZATION, "Bearer wrongsecret")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        client
-            .put(server.url("/api/files/raw"))
-            .header(AUTHORIZATION, "Bearer wrongsecret")
-            .body("wrong-token")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        client
-            .post(server.url("/api/reindex"))
-            .header(AUTHORIZATION, "Bearer wrongsecret")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    wait_for_reindex_idle(&client, &server, Some("topsecret"), Some(0)).await;
 
     // Valid token -> 201 Created
     let payload = b"public-direct-link-payload";
@@ -491,6 +439,34 @@ async fn test_token_auth_protects_api_but_allows_direct_links() {
         .unwrap();
     assert_eq!(upload_resp.status(), StatusCode::CREATED);
     let uploaded: FileResponse = upload_resp.json().await.unwrap();
+
+    // Missing token and wrong token -> 401 on all protected API endpoints
+    let file_meta_path = format!("/api/files/{}", uploaded.hash);
+    let protected_endpoints = [
+        (Method::GET, "/api/files"),
+        (Method::GET, "/api/status"),
+        (Method::PUT, "/api/files/raw"),
+        (Method::POST, "/api/reindex"),
+        (Method::GET, file_meta_path.as_str()),
+        (Method::DELETE, file_meta_path.as_str()),
+    ];
+    for auth in [None, Some("Bearer wrongsecret")] {
+        for (method, path) in &protected_endpoints {
+            let mut req = client.request(method.clone(), server.url(path));
+            if let Some(header_val) = auth {
+                req = req.header(AUTHORIZATION, header_val);
+            }
+            if *method == Method::PUT {
+                req = req.body("unauth");
+            }
+            let status = req.send().await.unwrap().status();
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for {method} {path} with auth={auth:?}"
+            );
+        }
+    }
 
     // Direct link, /healthz, and / require NO Authorization header
     let direct_resp = client
@@ -526,6 +502,7 @@ async fn test_disaster_recovery_after_deleting_local_sqlite() {
         None,
     )
     .await;
+    wait_for_reindex_idle(&client, &server1, None, Some(0)).await;
 
     let bytes1 = b"disaster-recovery-file-one";
     let form1 = Form::new().part(
@@ -561,8 +538,6 @@ async fn test_disaster_recovery_after_deleting_local_sqlite() {
         .await
         .unwrap();
 
-    // Ensure startup background reindex has completed before shutting down server #1
-    wait_for_reindex_idle(&client, &server1, Some(2)).await;
     server1.shutdown().await;
 
     // Delete <data_dir_1>/index.db (and -wal/-shm if present) completely
@@ -575,40 +550,18 @@ async fn test_disaster_recovery_after_deleting_local_sqlite() {
     }
     assert!(!data_dir_1.path().join("index.db").exists());
 
-    // Boot server #2 against the SAME storage_dir and a fresh data_dir (init: false)
-    let data_dir_2 = TempDir::new().unwrap();
+    // Boot server #2 reusing data_dir_1 against the SAME storage_dir (init: false)
     let server2 = TestServer::start(
         storage_dir.path().to_path_buf(),
-        data_dir_2.path().to_path_buf(),
+        data_dir_1.path().to_path_buf(),
         false,
         None,
         None,
     )
     .await;
 
-    // IMMEDIATELY download both files via /f/{hash} and verify exact bytes & original filenames
-    for (hash, expected_bytes, expected_name) in [
-        (&file1.hash, bytes1.as_slice(), "report-alpha.txt"),
-        (&file2.hash, bytes2.as_slice(), "备份-beta.bin"),
-    ] {
-        let resp = client
-            .get(server2.url(&format!("/f/{hash}")))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let cd = resp
-            .headers()
-            .get(CONTENT_DISPOSITION)
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert_eq!(parse_filename_from_cd(cd).as_deref(), Some(expected_name));
-        assert_eq!(resp.bytes().await.unwrap().as_ref(), expected_bytes);
-    }
-
-    // Poll /api/status until background reindex finishes with both files indexed
-    let status = wait_for_reindex_idle(&client, &server2, Some(2)).await;
+    // Poll /api/status until startup background reindex finishes with both files indexed
+    let status = wait_for_reindex_idle(&client, &server2, None, Some(2)).await;
     assert!(!status.reindexing);
     assert_eq!(status.indexed_files, 2);
 
@@ -641,6 +594,88 @@ async fn test_disaster_recovery_after_deleting_local_sqlite() {
     assert_eq!(found2.filename, "备份-beta.bin");
     assert_eq!(found2.size, bytes2.len() as u64);
 
+    // Write a 3rd valid <hash3>.blob + <hash3>.meta.json directly to storage (bypassing SQLite)
+    let bytes3 = b"direct-disk-fallback-payload-three";
+    let hash3 = sha256_hex(bytes3);
+    let name3 = "离线恢复-gamma.txt";
+    let shard3 = storage_dir
+        .path()
+        .join("objects")
+        .join(&hash3[0..2])
+        .join(&hash3[2..4]);
+    std::fs::create_dir_all(&shard3).unwrap();
+    std::fs::write(shard3.join(format!("{hash3}.blob")), bytes3).unwrap();
+    let meta3 = FileMeta {
+        hash: hash3.clone(),
+        filename: name3.to_string(),
+        size: bytes3.len() as u64,
+        mime: "text/plain".to_string(),
+        created_at: "2026-12-17T00:00:00Z".to_string(),
+    };
+    std::fs::write(
+        shard3.join(format!("{hash3}.meta.json")),
+        serde_json::to_vec_pretty(&meta3).unwrap(),
+    )
+    .unwrap();
+
+    // Immediately download via /f/{hash3} -> deterministic proof of .meta.json fallback
+    let fallback_resp = client
+        .get(server2.url(&format!("/f/{hash3}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fallback_resp.status(), StatusCode::OK);
+    let fallback_cd = fallback_resp
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(parse_filename_from_cd(fallback_cd).as_deref(), Some(name3));
+    assert_eq!(fallback_resp.bytes().await.unwrap().as_ref(), bytes3);
+
+    // Trigger POST /api/reindex -> 202 Accepted with started == true
+    let reindex_resp = client
+        .post(server2.url("/api/reindex"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reindex_resp.status(), StatusCode::ACCEPTED);
+    let reindex_body: ReindexResponse = reindex_resp.json().await.unwrap();
+    assert!(reindex_body.started);
+    assert!(reindex_body.reason.is_none());
+
+    // Wait until reindex completes with all 3 files indexed, then verify GET /api/files
+    let status_after = wait_for_reindex_idle(&client, &server2, None, Some(3)).await;
+    assert!(!status_after.reindexing);
+    assert_eq!(status_after.indexed_files, 3);
+
+    let listed_all: ListResponse = client
+        .get(server2.url("/api/files"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed_all.total, 3);
+    assert_eq!(listed_all.items.len(), 3);
+    for (expected_hash, expected_name, expected_len) in [
+        (&file1.hash, "report-alpha.txt", bytes1.len() as u64),
+        (&file2.hash, "备份-beta.bin", bytes2.len() as u64),
+        (&hash3, name3, bytes3.len() as u64),
+    ] {
+        let item = listed_all
+            .items
+            .iter()
+            .find(|i| &i.hash == expected_hash)
+            .unwrap_or_else(|| panic!("hash {expected_hash} missing from GET /api/files"));
+        assert_eq!(item.filename, expected_name);
+        assert_eq!(item.size, expected_len);
+    }
+
     server2.shutdown().await;
 }
 
@@ -658,7 +693,7 @@ async fn test_unmount_protection_blocks_writes_with_503() {
     .await;
     let client = http_client();
 
-    wait_for_reindex_idle(&client, &server, Some(0)).await;
+    wait_for_reindex_idle(&client, &server, None, Some(0)).await;
 
     // Healthy mount -> /healthz returns 200 OK with mount_ok: true
     let health_ok = client.get(server.url("/healthz")).send().await.unwrap();
@@ -713,6 +748,26 @@ async fn test_unmount_protection_blocks_writes_with_503() {
     let reindex_err: serde_json::Value = reindex_resp.json().await.unwrap();
     assert_eq!(reindex_err["error"], "mount_unavailable");
 
+    // DELETE /api/files/{hash} and GET /f/{missing_hash} -> 503 with error == "mount_unavailable"
+    let missing_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+    let del_resp = client
+        .delete(server.url(&format!("/api/files/{missing_hash}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let del_err: serde_json::Value = del_resp.json().await.unwrap();
+    assert_eq!(del_err["error"], "mount_unavailable");
+
+    let get_missing_resp = client
+        .get(server.url(&format!("/f/{missing_hash}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_missing_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let get_missing_err: serde_json::Value = get_missing_resp.json().await.unwrap();
+    assert_eq!(get_missing_err["error"], "mount_unavailable");
+
     // Re-create .bdstore-format to simulate mount recovery without server restart
     std::fs::write(
         &marker_path,
@@ -761,6 +816,7 @@ async fn test_max_upload_bytes_and_invalid_inputs() {
     )
     .await;
     let client = http_client();
+    wait_for_reindex_idle(&client, &server, None, Some(0)).await;
     let staging_dir = data_dir.path().join("staging");
 
     // Exactly 16 bytes -> 201 Created
