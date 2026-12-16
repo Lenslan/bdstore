@@ -608,6 +608,11 @@
       padding-right: 32px;
     }
 
+    .search-input::-webkit-search-cancel-button {
+      -webkit-appearance: none;
+      appearance: none;
+    }
+
     .search-clear {
       position: absolute;
       right: 6px;
@@ -888,8 +893,8 @@
         </svg>
         <div class="dropzone-title">拖拽文件到此处，点击选择文件，或按 <span class="kbd">Ctrl+V</span> 粘贴截图/文件</div>
         <div class="dropzone-sub">支持多文件依次上传 · 基于 SHA-256 自动去重秒传 · 永久直链</div>
-        <input id="fileInput" class="hidden-input" type="file" multiple>
       </div>
+      <input id="fileInput" class="hidden-input" type="file" multiple>
 
       <div id="progressBox" class="progress-box" aria-live="polite">
         <div class="progress-meta">
@@ -1017,13 +1022,16 @@
       }
 
       function openTokenPanel(reasonText, isWarn) {
+        var wasOpen = el.tokenPanel.classList.contains('open');
         el.tokenPanel.classList.add('open');
         el.tokenPanel.classList.toggle('warn', Boolean(isWarn));
         el.tokenHint.classList.toggle('warn', Boolean(isWarn));
         el.tokenHint.textContent = reasonText ||
           '如果服务端配置了 --token，请在此填写 Bearer Token（仅保存在当前浏览器 localStorage）。';
-        el.tokenInput.value = getToken();
-        el.tokenInput.focus();
+        if (!wasOpen) {
+          el.tokenInput.value = getToken();
+          el.tokenInput.focus();
+        }
       }
 
       function closeTokenPanel() {
@@ -1134,10 +1142,16 @@
         if (ok) {
           showToast((label || '内容') + '已复制到剪贴板', 'ok');
           if (button) {
-            var orig = button.textContent;
+            if (!button.dataset.origLabel) {
+              button.dataset.origLabel = button.textContent;
+            }
+            if (button._copyTimer) {
+              window.clearTimeout(button._copyTimer);
+            }
             button.textContent = '已复制';
-            window.setTimeout(function () {
-              button.textContent = orig;
+            button._copyTimer = window.setTimeout(function () {
+              button.textContent = button.dataset.origLabel;
+              button._copyTimer = null;
             }, 1400);
           }
         } else {
@@ -1222,6 +1236,7 @@
             cache: 'no-store'
           });
           if (res.status === 401) {
+            setReindexingUi(false);
             if (state.reindexPollTimer) {
               window.clearInterval(state.reindexPollTimer);
               state.reindexPollTimer = null;
@@ -1464,6 +1479,11 @@
 
           state.total = typeof data.total === 'number' ? data.total : 0;
           state.offset = typeof data.offset === 'number' ? data.offset : state.offset;
+          if (state.total > 0 && state.offset >= state.total) {
+            state.offset = Math.floor((state.total - 1) / PAGE_LIMIT) * PAGE_LIMIT;
+            loadFiles();
+            return;
+          }
           renderFilesTable(data.items || []);
           renderPagination();
         } catch (_) {
@@ -1709,91 +1729,103 @@
           var prefix = total > 1 ? '(' + index + '/' + total + ') ' : '';
           updateProgress(prefix + '正在上传：' + filename, 0, '0 B / ' + formatBytes(file.size));
 
-          var xhr = new XMLHttpRequest();
-          xhr.open('POST', '/api/files', true);
-          var token = getToken();
-          if (token) {
-            xhr.setRequestHeader('Authorization', 'Bearer ' + token);
-          }
-
-          xhr.upload.onprogress = function (evt) {
-            if (evt.lengthComputable && evt.total > 0) {
-              var pct = Math.round((evt.loaded / evt.total) * 100);
-              var detail = formatBytes(evt.loaded) + ' / ' + formatBytes(evt.total);
-              var stage = pct >= 100 ? '正在写入网盘并计算校验：' : '正在上传：';
-              updateProgress(prefix + stage + filename, pct, detail);
+          try {
+            var xhr = new XMLHttpRequest();
+            xhr.open('POST', '/api/files', true);
+            var token = getToken();
+            if (token) {
+              xhr.setRequestHeader('Authorization', 'Bearer ' + token);
             }
-          };
 
-          xhr.onload = function () {
-            var data = null;
-            try {
-              data = JSON.parse(xhr.responseText);
-            } catch (_) {
-              data = null;
-            }
-            if (xhr.status === 200 || xhr.status === 201) {
-              updateProgress(prefix + '已完成：' + filename, 100, formatBytes(file.size));
-              if (data) {
-                appendUploadResultCard(data);
+            xhr.upload.onprogress = function (evt) {
+              if (evt.lengthComputable && evt.total > 0) {
+                var pct = Math.round((evt.loaded / evt.total) * 100);
+                var detail = formatBytes(evt.loaded) + ' / ' + formatBytes(evt.total);
+                var stage = pct >= 100 ? '正在写入网盘并计算校验：' : '正在上传：';
+                updateProgress(prefix + stage + filename, pct, detail);
               }
-              resolve({ ok: true, unauthorized: false });
-              return;
-            }
-            if (xhr.status === 401) {
-              appendUploadErrorCard(filename, '未授权（401），请先配置正确的 Bearer Token。');
-              handleUnauthorized('上传文件');
-              resolve({ ok: false, unauthorized: true });
-              return;
-            }
-            var errMsg = (data && data.message) ? data.message : ('上传失败（HTTP ' + xhr.status + '）');
-            appendUploadErrorCard(filename, errMsg);
-            showToast(filename + ' 上传失败：' + errMsg, 'err');
-            resolve({ ok: false, unauthorized: false });
-          };
+            };
 
-          xhr.onerror = function () {
-            appendUploadErrorCard(filename, '网络中断或连接服务端失败。');
-            showToast(filename + ' 上传失败：网络错误', 'err');
-            resolve({ ok: false, unauthorized: false });
-          };
+            xhr.onload = function () {
+              var data = null;
+              try {
+                data = JSON.parse(xhr.responseText);
+              } catch (_) {
+                data = null;
+              }
+              if ((xhr.status === 200 || xhr.status === 201) && data && typeof data.hash === 'string') {
+                updateProgress(prefix + '已完成：' + filename, 100, formatBytes(file.size));
+                appendUploadResultCard(data);
+                resolve({ ok: true, unauthorized: false });
+                return;
+              }
+              if (xhr.status === 401) {
+                appendUploadErrorCard(filename, '未授权（401），请先配置正确的 Bearer Token。');
+                handleUnauthorized('上传文件');
+                resolve({ ok: false, unauthorized: true });
+                return;
+              }
+              var errMsg = (data && data.message)
+                ? data.message
+                : ((xhr.status === 200 || xhr.status === 201)
+                  ? '服务端返回了无效的响应数据'
+                  : ('上传失败（HTTP ' + xhr.status + '）'));
+              appendUploadErrorCard(filename, errMsg);
+              showToast(filename + ' 上传失败：' + errMsg, 'err');
+              resolve({ ok: false, unauthorized: false });
+            };
 
-          xhr.onabort = function () {
-            appendUploadErrorCard(filename, '上传已取消。');
-            resolve({ ok: false, unauthorized: false });
-          };
+            xhr.onerror = function () {
+              appendUploadErrorCard(filename, '网络中断或连接服务端失败。');
+              showToast(filename + ' 上传失败：网络错误', 'err');
+              resolve({ ok: false, unauthorized: false });
+            };
 
-          var formData = new FormData();
-          formData.append('file', file, filename);
-          xhr.send(formData);
+            xhr.onabort = function () {
+              appendUploadErrorCard(filename, '上传已取消。');
+              resolve({ ok: false, unauthorized: false });
+            };
+
+            var formData = new FormData();
+            formData.append('file', file, filename);
+            xhr.send(formData);
+          } catch (err) {
+            var errText = (err && err.message) ? ('请求异常：' + err.message) : '请求初始化失败，请检查 Token 是否有效。';
+            appendUploadErrorCard(filename, errText);
+            showToast(filename + ' 上传失败：' + errText, 'err');
+            resolve({ ok: false, unauthorized: false });
+          }
         });
       }
 
       async function processUploadQueue() {
         state.uploading = true;
         var anySuccess = false;
-        while (state.uploadQueue.length > 0) {
-          var next = state.uploadQueue.shift();
-          state.uploadDoneCount += 1;
-          var res = await uploadSingleFile(next, state.uploadDoneCount, state.uploadTotalCount);
-          if (res.ok) {
-            anySuccess = true;
+        try {
+          while (state.uploadQueue.length > 0) {
+            var next = state.uploadQueue.shift();
+            state.uploadDoneCount += 1;
+            var res = await uploadSingleFile(next, state.uploadDoneCount, state.uploadTotalCount);
+            if (res && res.ok) {
+              anySuccess = true;
+            }
+            if (res && res.unauthorized) {
+              state.uploadQueue = [];
+              break;
+            }
           }
-          if (res.unauthorized) {
-            state.uploadQueue = [];
-            break;
-          }
-        }
-        state.uploading = false;
-        window.setTimeout(function () {
-          if (!state.uploading) {
-            el.progressBox.classList.remove('active');
-          }
-        }, 600);
+        } finally {
+          state.uploading = false;
+          window.setTimeout(function () {
+            if (!state.uploading) {
+              el.progressBox.classList.remove('active');
+            }
+          }, 600);
 
-        if (anySuccess) {
-          loadFiles();
-          loadStatus(false);
+          if (anySuccess) {
+            loadFiles();
+            loadStatus(false);
+          }
         }
       }
 
@@ -1810,7 +1842,13 @@
 
       el.tokenForm.addEventListener('submit', function (e) {
         e.preventDefault();
-        setToken(el.tokenInput.value);
+        var raw = (el.tokenInput.value || '').trim();
+        if (raw && !/^[\x21-\x7E]+$/.test(raw)) {
+          showToast('Token 格式无效：仅允许可打印 ASCII 字符且不能包含空格', 'err');
+          el.tokenInput.focus();
+          return;
+        }
+        setToken(raw);
         closeTokenPanel();
         showToast(getToken() ? 'Token 已保存' : 'Token 已清空', 'ok');
         loadStatus(false);
@@ -1896,8 +1934,16 @@
       });
 
       document.addEventListener('paste', function (e) {
+        var target = e.target;
+        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+          return;
+        }
         var cd = e.clipboardData;
         if (!cd) {
+          return;
+        }
+        if (cd.types && Array.prototype.indexOf.call(cd.types, 'text/plain') !== -1 &&
+            !(cd.files && cd.files.length > 0)) {
           return;
         }
         var entries = [];
@@ -1954,8 +2000,9 @@
       });
 
       el.refreshBtn.addEventListener('click', function () {
-        loadHealth();
-        loadStatus(false);
+        loadHealth().then(function () {
+          loadStatus(false);
+        });
         loadFiles();
       });
 
