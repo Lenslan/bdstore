@@ -7,13 +7,84 @@ use futures_util::StreamExt;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use percent_encoding::percent_decode_str;
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH};
-use std::path::{Path, PathBuf};
+use std::net::IpAddr;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+
+fn fallback_filename(hash: &str) -> String {
+    let short: String = hash.chars().take(12).collect();
+    format!("{short}.bin")
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let upper = stem.trim_end().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitize a server-supplied filename so it is safe as a single local filename on Windows and Unix.
+pub fn sanitize_local_filename(raw: &str, hash: &str) -> String {
+    let base = sanitize_filename(raw, hash);
+    let replaced: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = replaced.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let capped: String = trimmed.chars().take(200).collect();
+    let mut name = capped
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_string();
+
+    if name.is_empty() {
+        return fallback_filename(hash);
+    }
+
+    let stem = name.split('.').next().unwrap_or("");
+    if is_windows_reserved_name(stem) {
+        name.insert(0, '_');
+    }
+
+    let mut components = Path::new(&name).components();
+    let is_single_normal =
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+    if !is_single_normal {
+        return fallback_filename(hash);
+    }
+
+    name
+}
 
 /// Extract a 64-char lowercase SHA-256 hash from either a raw hash or a `/f/<hash>` URL.
 pub fn extract_hash(input: &str) -> Result<String, AppError> {
@@ -147,11 +218,39 @@ fn make_progress_bar(total: Option<u64>, prefix: &str) -> ProgressBar {
     pb
 }
 
-fn is_loopback_server(server: &str) -> bool {
-    reqwest::Url::parse(server)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let ip_str = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    ip_str.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn resolve_download_path(
+    output: Option<PathBuf>,
+    default_dir: Option<&Path>,
+    content_disposition: Option<&str>,
+    hash: &str,
+) -> PathBuf {
+    match output {
+        Some(path) => path,
+        None => {
+            let raw_name = content_disposition
+                .and_then(parse_filename_from_cd)
+                .unwrap_or_else(|| fallback_filename(hash));
+            let safe_name = sanitize_local_filename(&raw_name, hash);
+            match default_dir {
+                Some(dir) => dir.join(safe_name),
+                None => PathBuf::from(safe_name),
+            }
+        }
+    }
 }
 
 pub struct BdStoreClient {
@@ -166,11 +265,18 @@ impl BdStoreClient {
         if server.is_empty() {
             return Err(AppError::BadRequest("server URL must not be empty".into()));
         }
+        let parsed = reqwest::Url::parse(&server)
+            .map_err(|e| AppError::BadRequest(format!("invalid server URL '{server}': {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(AppError::BadRequest(format!(
+                "server URL '{server}' must use http or https with a valid host"
+            )));
+        }
 
         let mut builder = reqwest::Client::builder()
             .user_agent(concat!("bdstore/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30));
-        if is_loopback_server(&server) {
+        if is_loopback_url(&parsed) {
             builder = builder.no_proxy();
         }
         let http = builder
@@ -196,10 +302,43 @@ impl BdStoreClient {
             return Ok(resp);
         }
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let Ok(bytes) = chunk else {
+                break;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+            if bytes.len() > remaining {
+                buf.extend_from_slice(&bytes[..remaining]);
+                truncated = true;
+                break;
+            }
+            buf.extend_from_slice(&bytes);
+            if buf.len() == MAX_ERROR_BODY_BYTES {
+                while let Some(next_chunk) = stream.next().await {
+                    match next_chunk {
+                        Ok(more) if !more.is_empty() => {
+                            truncated = true;
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+                break;
+            }
+        }
+        let body = String::from_utf8_lossy(&buf);
         let trimmed = body.trim();
         let detail = if trimmed.is_empty() {
             format!("HTTP {status}")
+        } else if truncated {
+            format!("HTTP {status}: {trimmed}... (truncated)")
         } else {
             format!("HTTP {status}: {trimmed}")
         };
@@ -211,6 +350,19 @@ impl BdStoreClient {
         path: &Path,
         override_name: Option<&str>,
     ) -> Result<FileResponse, AppError> {
+        let path_meta = tokio::fs::metadata(path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AppError::NotFound(path.display().to_string())
+            } else {
+                AppError::from(e)
+            }
+        })?;
+        if !path_meta.is_file() {
+            return Err(AppError::BadRequest(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
         let file = File::open(path).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 AppError::NotFound(path.display().to_string())
@@ -268,6 +420,15 @@ impl BdStoreClient {
         hash_or_url: &str,
         output: Option<PathBuf>,
     ) -> Result<PathBuf, AppError> {
+        self.get_inner(hash_or_url, output, None).await
+    }
+
+    async fn get_inner(
+        &self,
+        hash_or_url: &str,
+        output: Option<PathBuf>,
+        default_dir: Option<&Path>,
+    ) -> Result<PathBuf, AppError> {
         let hash = extract_hash(hash_or_url)?;
         let url = format!("{}/f/{hash}?download=1", self.server);
         let resp = self
@@ -278,22 +439,16 @@ impl BdStoreClient {
             .map_err(|e| AppError::Internal(format!("download request failed: {e}")))?;
         let resp = Self::check_response(resp).await?;
 
-        let dest = match output {
-            Some(path) => path,
-            None => {
-                let raw_name = resp
-                    .headers()
-                    .get(CONTENT_DISPOSITION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_filename_from_cd)
-                    .unwrap_or_else(|| format!("{}.bin", &hash[..12]));
-                PathBuf::from(sanitize_filename(&raw_name, &hash))
-            }
-        };
+        let cd = resp
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok());
+        let dest = resolve_download_path(output, default_dir, cd, &hash);
 
-        let pb = make_progress_bar(resp.content_length(), "Downloading");
+        let total = resp.content_length();
         let file = File::create(&dest).await?;
         let mut writer = BufWriter::with_capacity(STREAM_CHUNK_SIZE, file);
+        let pb = make_progress_bar(total, "Downloading");
         let mut stream = resp.bytes_stream();
 
         let write_res: Result<(), AppError> = async {
@@ -482,6 +637,133 @@ mod tests {
         assert_eq!(parse_filename_from_cd("inline"), None);
     }
 
+    #[test]
+    fn sanitizes_local_filenames_for_windows_and_unix() {
+        assert_eq!(sanitize_local_filename("C:evil.exe", SAMPLE_HASH), "C_evil.exe");
+        assert_eq!(
+            sanitize_local_filename("backup-2026-12-17T10:30:00.tar.gz", SAMPLE_HASH),
+            "backup-2026-12-17T10_30_00.tar.gz"
+        );
+        assert_eq!(
+            sanitize_local_filename("a<b>c|d?e*f\"g", SAMPLE_HASH),
+            "a_b_c_d_e_f_g"
+        );
+
+        assert_eq!(sanitize_local_filename("CON", SAMPLE_HASH), "_CON");
+        assert_eq!(sanitize_local_filename("con.txt", SAMPLE_HASH), "_con.txt");
+        assert_eq!(sanitize_local_filename("NUL", SAMPLE_HASH), "_NUL");
+        assert_eq!(sanitize_local_filename("LPT1.log", SAMPLE_HASH), "_LPT1.log");
+        assert_eq!(sanitize_local_filename("PRN", SAMPLE_HASH), "_PRN");
+        assert_eq!(sanitize_local_filename("AUX.bin", SAMPLE_HASH), "_AUX.bin");
+        assert_eq!(
+            sanitize_local_filename("com9.tar.gz", SAMPLE_HASH),
+            "_com9.tar.gz"
+        );
+
+        // Truncation at 200 chars must not leave trailing dots or spaces
+        let trailing_dots = format!("{}.....txt", "a".repeat(198));
+        let sanitized_long = sanitize_local_filename(&trailing_dots, SAMPLE_HASH);
+        assert_eq!(sanitized_long, "a".repeat(198));
+        assert!(!sanitized_long.ends_with('.'));
+        assert!(sanitized_long.chars().count() <= 200);
+
+        let trailing_spaces = format!("{}     .txt", "b".repeat(198));
+        let sanitized_spaces = sanitize_local_filename(&trailing_spaces, SAMPLE_HASH);
+        assert_eq!(sanitized_spaces, "b".repeat(198));
+
+        // Normal UTF-8 and ASCII filenames
+        assert_eq!(sanitize_local_filename("架构图.png", SAMPLE_HASH), "架构图.png");
+        assert_eq!(
+            sanitize_local_filename("report-2026.pdf", SAMPLE_HASH),
+            "report-2026.pdf"
+        );
+
+        // Fallback and traversal
+        assert_eq!(sanitize_local_filename("...", SAMPLE_HASH), "0123456789ab.bin");
+        assert_eq!(sanitize_local_filename("", SAMPLE_HASH), "0123456789ab.bin");
+        assert_eq!(
+            sanitize_local_filename("../../etc/passwd", SAMPLE_HASH),
+            "passwd"
+        );
+    }
+
+    #[test]
+    fn validates_server_url_and_loopback_detection() {
+        for invalid in ["alpine:8080", "file:///tmp", "", "   ", "http://"] {
+            let err = BdStoreClient::new(ResolvedClientConfig {
+                server: invalid.into(),
+                token: None,
+            })
+            .err()
+            .unwrap_or_else(|| panic!("expected error for '{invalid}'"));
+            assert!(
+                matches!(err, AppError::BadRequest(_)),
+                "expected BadRequest for '{invalid}', got {err:?}"
+            );
+        }
+
+        assert!(BdStoreClient::new(ResolvedClientConfig {
+            server: "http://127.0.0.1:8080".into(),
+            token: None,
+        })
+        .is_ok());
+        assert!(BdStoreClient::new(ResolvedClientConfig {
+            server: "https://files.example.com/".into(),
+            token: None,
+        })
+        .is_ok());
+
+        for loopback in [
+            "http://127.0.0.1:8080",
+            "http://127.0.0.2:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "https://LOCALHOST:8443",
+        ] {
+            let url = reqwest::Url::parse(loopback).unwrap();
+            assert!(is_loopback_url(&url), "expected loopback for {loopback}");
+        }
+        for remote in ["https://files.example.com", "http://10.0.0.1:8080"] {
+            let url = reqwest::Url::parse(remote).unwrap();
+            assert!(!is_loopback_url(&url), "expected non-loopback for {remote}");
+        }
+    }
+
+    #[test]
+    fn resolves_download_paths_safely() {
+        assert_eq!(
+            resolve_download_path(
+                None,
+                None,
+                Some("attachment; filename*=UTF-8''%E6%9E%B6%E6%9E%84%E5%9B%BE.png"),
+                SAMPLE_HASH,
+            ),
+            PathBuf::from("架构图.png")
+        );
+        assert_eq!(
+            resolve_download_path(
+                None,
+                None,
+                Some("attachment; filename=\"CON.txt\""),
+                SAMPLE_HASH,
+            ),
+            PathBuf::from("_CON.txt")
+        );
+        assert_eq!(
+            resolve_download_path(None, None, None, SAMPLE_HASH),
+            PathBuf::from("0123456789ab.bin")
+        );
+        assert_eq!(
+            resolve_download_path(
+                Some(PathBuf::from("explicit.bin")),
+                Some(Path::new("ignored-dir")),
+                Some("attachment; filename=\"ignored.txt\""),
+                SAMPLE_HASH,
+            ),
+            PathBuf::from("explicit.bin")
+        );
+    }
+
     #[tokio::test]
     async fn client_roundtrip_put_get_list_reindex_delete() {
         use crate::config::ServeConfig;
@@ -512,6 +794,21 @@ mod tests {
         })
         .unwrap();
 
+        // Put rejects directory and missing file cleanly
+        let dir_err = client.put(dir.path(), None).await.unwrap_err();
+        assert!(
+            matches!(dir_err, AppError::BadRequest(ref m) if m.contains("is not a regular file")),
+            "unexpected error for directory: {dir_err:?}"
+        );
+        let missing_err = client
+            .put(&dir.path().join("does-not-exist.bin"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing_err, AppError::NotFound(_)),
+            "unexpected error for missing file: {missing_err:?}"
+        );
+
         // Put a file with UTF-8 override name
         let src_path = dir.path().join("sample.txt");
         let payload = b"hello bdstore client streaming roundtrip";
@@ -521,6 +818,11 @@ mod tests {
         assert_eq!(uploaded.filename, "架构图.txt");
         assert_eq!(uploaded.size, payload.len() as u64);
         assert_eq!(uploaded.deduplicated, Some(false));
+
+        // Second upload deduplicates
+        let deduped = client.put(&src_path, Some("duplicate.txt")).await.unwrap();
+        assert_eq!(deduped.hash, uploaded.hash);
+        assert_eq!(deduped.deduplicated, Some(true));
 
         // List files
         let listed = client.list(Some("架构图"), 10, 0).await.unwrap();
@@ -535,6 +837,34 @@ mod tests {
             .unwrap();
         assert_eq!(saved, dest_path);
         assert_eq!(std::fs::read(&dest_path).unwrap(), payload);
+
+        // Get with output = None derives sanitized filename from Content-Disposition
+        let download_dir = dir.path().join("auto-dl");
+        std::fs::create_dir_all(&download_dir).unwrap();
+        let auto_saved = client
+            .get_inner(&uploaded.url, None, Some(&download_dir))
+            .await
+            .unwrap();
+        assert_eq!(auto_saved, download_dir.join("架构图.txt"));
+        assert_eq!(std::fs::read(&auto_saved).unwrap(), payload);
+
+        // Put a file with a Windows-unsafe filename (colon) and verify header-derived download sanitizes it
+        let ts_src = dir.path().join("ts.txt");
+        let ts_payload = b"timestamped backup content";
+        std::fs::write(&ts_src, ts_payload).unwrap();
+        let ts_uploaded = client
+            .put(&ts_src, Some("backup-2026-12-17T10:30:00.tar.gz"))
+            .await
+            .unwrap();
+        let ts_saved = client
+            .get_inner(&ts_uploaded.url, None, Some(&download_dir))
+            .await
+            .unwrap();
+        assert_eq!(
+            ts_saved,
+            download_dir.join("backup-2026-12-17T10_30_00.tar.gz")
+        );
+        assert_eq!(std::fs::read(&ts_saved).unwrap(), ts_payload);
 
         // Reindex
         let reindex = client.reindex().await.unwrap();
@@ -553,6 +883,55 @@ mod tests {
         .unwrap();
         let err = bad_client.list(None, 10, 0).await.unwrap_err();
         assert!(err.to_string().contains("401"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn check_response_bounds_oversized_error_bodies() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/huge-error",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "x".repeat(10_000)) }),
+            )
+            .route(
+                "/short-error",
+                get(|| async { (StatusCode::BAD_REQUEST, "short error") }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let huge_resp = http
+            .get(format!("http://{addr}/huge-error"))
+            .send()
+            .await
+            .unwrap();
+        let huge_err = BdStoreClient::check_response(huge_resp).await.unwrap_err();
+        let huge_msg = huge_err.to_string();
+        assert!(huge_msg.contains("500"));
+        assert!(huge_msg.ends_with("... (truncated)"));
+        assert!(huge_msg.len() <= MAX_ERROR_BODY_BYTES + 128);
+
+        let short_resp = http
+            .get(format!("http://{addr}/short-error"))
+            .send()
+            .await
+            .unwrap();
+        let short_err = BdStoreClient::check_response(short_resp).await.unwrap_err();
+        let short_msg = short_err.to_string();
+        assert!(short_msg.contains("400"));
+        assert!(short_msg.contains("short error"));
+        assert!(!short_msg.contains("truncated"));
 
         server_task.abort();
     }

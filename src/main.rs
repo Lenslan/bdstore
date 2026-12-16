@@ -1,7 +1,7 @@
 use bdstore::client::{copy_to_clipboard, BdStoreClient};
 use bdstore::config::{
     default_client_config_path, load_client_config, resolve_client_config, save_client_config,
-    ServeConfig,
+    ClientFileConfig, ServeConfig,
 };
 use bdstore::error::AppError;
 use bdstore::server::{build_router, init_app_state};
@@ -174,11 +174,14 @@ fn format_timestamp(raw: &str) -> String {
 }
 
 fn build_client(args: ClientArgs) -> Result<BdStoreClient, AppError> {
-    let cfg_path = default_client_config_path()?;
-    let file_cfg = load_client_config(&cfg_path)?;
+    let file_cfg = match default_client_config_path() {
+        Ok(cfg_path) => load_client_config(&cfg_path)?,
+        Err(_) => ClientFileConfig::default(),
+    };
     let env_server = std::env::var("BDSTORE_URL").ok();
     let env_token = std::env::var("BDSTORE_TOKEN").ok();
-    let resolved = resolve_client_config(args.server, args.token, env_server, env_token, &file_cfg)?;
+    let resolved =
+        resolve_client_config(args.server, args.token, env_server, env_token, &file_cfg)?;
     BdStoreClient::new(resolved)
 }
 
@@ -277,7 +280,7 @@ async fn run() -> Result<(), AppError> {
             if show || !modified {
                 let server_display = cfg.server.as_deref().unwrap_or("(not set)");
                 let token_display = match cfg.token.as_deref() {
-                    Some(t) if !t.is_empty() => "**** (set)",
+                    Some(t) if !t.trim().is_empty() => "**** (set)",
                     _ => "(not set)",
                 };
                 println!("Config: {}", path.display());
@@ -561,5 +564,42 @@ mod tests {
             }
             other => panic!("expected Reindex, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_conflicting_config_token_flags() {
+        let res = Cli::try_parse_from([
+            "bdstore",
+            "config",
+            "--token",
+            "secret",
+            "--clear-token",
+        ]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn formats_bytes_human_readably() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GiB");
+        assert_eq!(format_bytes(1024u64.pow(4)), "1.0 TiB");
+    }
+
+    #[test]
+    fn formats_rfc3339_timestamps() {
+        assert_eq!(
+            format_timestamp("2026-12-17T10:30:45Z"),
+            "2026-12-17 10:30:45"
+        );
+        assert_eq!(
+            format_timestamp("2026-12-17T18:30:45+08:00"),
+            "2026-12-17 18:30:45"
+        );
+        assert_eq!(format_timestamp("not-a-timestamp"), "not-a-timestamp");
     }
 }
