@@ -1,0 +1,6 @@
+/target
+/bdstore-data
+*.db
+*.db-journal
+*.db-wal
+.DS_Store
