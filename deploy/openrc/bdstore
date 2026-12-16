@@ -1,0 +1,56 @@
+#!/sbin/openrc-run
+
+name="bdstore"
+description="Content-addressed permanent file database over CloudDrive2 / Baidu Netdisk"
+
+: "${BDSTORE_LISTEN:=0.0.0.0:8080}"
+: "${BDSTORE_STORAGE_DIR:=/mnt/baidu/bdstore}"
+: "${BDSTORE_DATA_DIR:=/var/lib/bdstore}"
+: "${BDSTORE_LOG:=/var/log/bdstore.log}"
+
+supervisor="supervise-daemon"
+command="/usr/local/bin/bdstore"
+command_args="serve --listen ${BDSTORE_LISTEN} --storage-dir ${BDSTORE_STORAGE_DIR} --data-dir ${BDSTORE_DATA_DIR}"
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="${BDSTORE_LOG}"
+error_log="${BDSTORE_LOG}"
+respawn_delay=5
+respawn_max=0
+
+depend() {
+    need net
+    after localmount
+}
+
+start_pre() {
+    checkpath --directory --mode 0750 "${BDSTORE_DATA_DIR}"
+    checkpath --file --mode 0640 "${BDSTORE_LOG}"
+
+    export BDSTORE_LISTEN
+    export BDSTORE_STORAGE_DIR
+    export BDSTORE_DATA_DIR
+
+    if [ -n "${BDSTORE_PUBLIC_URL:-}" ]; then
+        export BDSTORE_PUBLIC_URL
+    else
+        unset BDSTORE_PUBLIC_URL
+    fi
+
+    if [ -n "${BDSTORE_TOKEN:-}" ]; then
+        export BDSTORE_TOKEN
+    else
+        unset BDSTORE_TOKEN
+    fi
+
+    if [ -n "${BDSTORE_MAX_UPLOAD_BYTES:-}" ]; then
+        export BDSTORE_MAX_UPLOAD_BYTES
+    else
+        unset BDSTORE_MAX_UPLOAD_BYTES
+    fi
+
+    if [ -n "${RUST_LOG:-}" ]; then
+        export RUST_LOG
+    else
+        unset RUST_LOG
+    fi
+}

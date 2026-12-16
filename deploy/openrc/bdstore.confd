@@ -1,0 +1,33 @@
+# /etc/conf.d/bdstore - OpenRC configuration for bdstore
+#
+# Copy this file to /etc/conf.d/bdstore and adjust paths / options before
+# starting the service (`rc-service bdstore start`).
+
+# HTTP listen address (default: 0.0.0.0:8080)
+BDSTORE_LISTEN="0.0.0.0:8080"
+
+# CloudDrive2 / Baidu Netdisk FUSE storage directory (source of truth).
+# Must be initialized once with:
+#   /usr/local/bin/bdstore serve --storage-dir /mnt/baidu/bdstore --data-dir /var/lib/bdstore --init
+BDSTORE_STORAGE_DIR="/mnt/baidu/bdstore"
+
+# Local Alpine directory for upload staging and rebuildable SQLite index.db
+BDSTORE_DATA_DIR="/var/lib/bdstore"
+
+# Optional public base URL used in generated /f/<hash> links (no trailing slash).
+# Leave empty to infer from incoming Host / X-Forwarded-Proto headers.
+# BDSTORE_PUBLIC_URL="https://files.example.com"
+
+# Optional Bearer token protecting all /api/* management & upload routes.
+# Strongly recommended if accessed via a browser or exposed beyond localhost.
+# BDSTORE_TOKEN="replace-with-a-strong-random-token"
+
+# Optional maximum single-file upload size in bytes (leave unset for unlimited).
+# Example: 10 GiB = 10737418240
+# BDSTORE_MAX_UPLOAD_BYTES="10737418240"
+
+# Optional tracing log filter (default: bdstore=info,tower_http=info)
+# RUST_LOG="bdstore=info,tower_http=info"
+
+# Log file path written by OpenRC supervise-daemon
+BDSTORE_LOG="/var/log/bdstore.log"
