@@ -82,9 +82,9 @@ docker run -d --name bdstore --restart unless-stopped \
 
 #### 方式 B：原生二进制 + OpenRC 开机自启
 
-**1) 获取 Alpine 静态二进制**
+**1) 获取 Alpine 二进制**
 
-可直接在 Alpine 上执行 `apk add rust cargo musl-dev && cargo build --release --no-default-features`，或在任意装有 Docker 的机器上从构建阶段导出：
+推荐使用 Docker 构建阶段导出静态 musl 二进制（或直接在 Alpine 3.21+ 安装 Rust 1.89+ 后执行 `cargo build --release --no-default-features`）：
 
 ```sh
 docker build --target builder -t bdstore-builder .
@@ -254,4 +254,4 @@ curl -X PUT --data-binary @big.zip \
 1. 在新主机挂载同一个百度网盘目录（CloudDrive2），指向原有 `--storage-dir`（目录中已包含 `.bdstore-format` 与 `objects/`）。
 2. 直接启动 `bdstore serve`（无需再次传 `--init`），指向一个全新的本地 `--data-dir`。
 3. **直链第 0 秒立即可用**：即使 `index.db` 尚为空，`/f/{sha256}` 与 `GET /api/files/:hash` 在索引未命中时会自动回退读取网盘 `objects/ab/cd/<hash>.blob` 与 `.meta.json`，外部已引用的永久直链零中断。
-4. **后台自动重建列表索引**：服务端检测到挂载就绪且本地 `index.db` 为空时，会自动在后台扫描所有 `.meta.json` 并发回填索引（扫描期间新上传与删除的变更不会丢失），完成后 `GET /api/files` 与 Web UI 列表即刻恢复完整。任何时候也可执行 `bdstore reindex` 或 `POST /api/reindex` 手动同步索引。
+4. **后台自动重建列表索引**：服务端检测到挂载就绪且本地 `index.db` 为空时，会自动在后台扫描网盘 `.blob`/`.meta.json` 并回填索引（扫描期间新上传与删除的变更不会丢失），完成后 `GET /api/files` 与 Web UI 列表即刻恢复完整。任何时候也可执行 `bdstore reindex` 或 `POST /api/reindex` 手动同步索引。

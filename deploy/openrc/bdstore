@@ -10,7 +10,7 @@ description="Content-addressed permanent file database over CloudDrive2 / Baidu 
 
 supervisor="supervise-daemon"
 command="/usr/local/bin/bdstore"
-command_args="serve --listen ${BDSTORE_LISTEN} --storage-dir ${BDSTORE_STORAGE_DIR} --data-dir ${BDSTORE_DATA_DIR}"
+command_args="serve"
 pidfile="/run/${RC_SVCNAME}.pid"
 output_log="${BDSTORE_LOG}"
 error_log="${BDSTORE_LOG}"
