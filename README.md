@@ -52,15 +52,12 @@ docker build -t bdstore:latest .
 
 ```sh
 docker run -d --name bdstore --restart unless-stopped \
-  -p 8080:8080 \
-  -v /mnt/baidu:/mnt/baidu:rslave \
+  -p <new port>:8080 \
+  -v <real addr>bdstore:/mnt/baidu:rslave \
   -v /var/lib/bdstore:/var/lib/bdstore \
-  -e BDSTORE_TOKEN="替换为你的随机强口令" \
-  -e BDSTORE_PUBLIC_URL="http://<alpine-tailscale>:8080" \
+  -e BDSTORE_TOKEN="<custom token>" \
+  -e BDSTORE_PUBLIC_URL="<文件链接的url>" \
   bdstore:latest \
-  serve --listen 0.0.0.0:8080 \
-        --storage-dir /mnt/baidu/bdstore \
-        --data-dir /var/lib/bdstore \
         --init
 ```
 
@@ -70,11 +67,11 @@ docker run -d --name bdstore --restart unless-stopped \
 
 ```sh
 docker run -d --name bdstore --restart unless-stopped \
-  -p 8080:8080 \
-  -v /mnt/baidu:/mnt/baidu:rslave \
+  -p <new port>:8080 \
+  -v <real addr>bdstore:/mnt/baidu:rslave \
   -v /var/lib/bdstore:/var/lib/bdstore \
-  -e BDSTORE_TOKEN="替换为你的随机强口令" \
-  -e BDSTORE_PUBLIC_URL="http://<alpine-tailscale>:8080" \
+  -e BDSTORE_TOKEN="<custom token>" \
+  -e BDSTORE_PUBLIC_URL="<文件链接的url>" \
   bdstore:latest
 ```
 
