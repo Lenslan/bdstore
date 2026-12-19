@@ -1,0 +1,68 @@
+# CloudDrive2 + bdstore 联合编排模板
+#
+# 只需要配置一个宿主机目录：
+#   CLOUDDRIVE_HOST_DIR — CloudDrive2 的 /CloudNAS 挂载到宿主机的目录（须提前存在于宿主机）
+#
+# 容器映射关系：
+#   clouddrive: ${CLOUDDRIVE_HOST_DIR} -> /CloudNAS   (shared)
+#   bdstore:    ${CLOUDDRIVE_HOST_DIR} -> /mnt/baidu  (rslave, create_host_path: false)
+#
+# bdstore 默认读写容器内的 /mnt/baidu/bdstore（对应宿主机 ${CLOUDDRIVE_HOST_DIR}/bdstore）。
+# 如果你的存储目录在宿主机挂载目录下是别的子目录（例如 ${CLOUDDRIVE_HOST_DIR}/xxx），
+# 只需修改 BDSTORE_SUBDIR 即可（如 BDSTORE_SUBDIR=xxx；直接用根目录则设为 .）。
+#
+# 首次部署：
+#   1) 先启动 clouddrive，并确认网盘已挂载到 ${CLOUDDRIVE_HOST_DIR}：
+#      docker compose -f deploy/docker-compose.yml up -d clouddrive
+#   2) 一次性初始化 .bdstore-format 哨兵文件（看到 "bdstore listening" 后按 Ctrl+C 退出）：
+#      docker compose -f deploy/docker-compose.yml run --rm --no-deps bdstore serve --init
+#   3) 正常启动全部服务（bdstore 会等 clouddrive healthcheck 通过后再启动）：
+#      docker compose -f deploy/docker-compose.yml up -d
+
+services:
+  clouddrive:
+    image: cloudnas/clouddrive2
+    container_name: clouddrive
+    restart: unless-stopped
+    privileged: true
+    devices:
+      - /dev/fuse:/dev/fuse
+    ports:
+      - "19798:19798"
+    volumes:
+      - ${CLOUDDRIVE_HOST_DIR:-/mnt/baidu}:/CloudNAS:shared
+      - ${CLOUDDRIVE_CONFIG_DIR:-/var/lib/clouddrive/Config}:/Config
+    healthcheck:
+      # 确认 CloudDrive2 已完成挂载且哨兵文件可见
+      test: ["CMD-SHELL", "test -f \"/CloudNAS/${BDSTORE_SUBDIR:-bdstore}/.bdstore-format\""]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 10s
+
+  bdstore:
+    image: bdstore:latest
+    build:
+      context: ..
+    container_name: bdstore
+    restart: unless-stopped
+    depends_on:
+      clouddrive:
+        condition: service_healthy
+    ports:
+      - "${BDSTORE_PORT:-8080}:8080"
+    environment:
+      BDSTORE_STORAGE_DIR: /mnt/baidu/${BDSTORE_SUBDIR:-bdstore}
+      BDSTORE_DATA_DIR: /var/lib/bdstore
+      BDSTORE_TOKEN: ${BDSTORE_TOKEN:-}
+      BDSTORE_PUBLIC_URL: ${BDSTORE_PUBLIC_URL:-}
+    volumes:
+      # 绑定与 CloudDrive2 相同的宿主机挂载目录（而非更深层子目录），
+      # 并关闭 create_host_path + 启用 rslave，避免 bdstore 先启动时自动建目录把挂载点弄非空
+      - type: bind
+        source: ${CLOUDDRIVE_HOST_DIR:-/mnt/baidu}
+        target: /mnt/baidu
+        bind:
+          propagation: rslave
+          create_host_path: false
+      - ${BDSTORE_DATA_DIR:-/var/lib/bdstore}:/var/lib/bdstore

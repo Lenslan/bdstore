@@ -48,31 +48,56 @@
 docker build -t bdstore:latest .
 ```
 
-首次运行需携带 `--init` 在百度网盘挂载目录下创建 `.bdstore-format` 标记（只需执行一次；后续重启可去掉 `--init`）：
+**挂载原则（防止 `bdstore` 先启动把 CloudDrive2 挂载目录弄成非空）**：
+
+`bdstore` 不需要关心网盘内部结构，只需要直接绑定 **CloudDrive2 挂载到宿主机的那个目录**（记为 `<宿主机挂载目录>`，即 CloudDrive2 `-v <宿主机挂载目录>:/CloudNAS:shared` 冒号左侧的路径）到容器内的 `/mnt/baidu`：
+
+- `bdstore` 容器默认数据目录为 `/mnt/baidu/bdstore`（对应宿主机 `<宿主机挂载目录>/bdstore`）；如果你的实际目录在 `<宿主机挂载目录>` 下有不同名称，按需通过 `-e BDSTORE_STORAGE_DIR="/mnt/baidu/<子目录>"` 指定即可。
+
+> **关键注意事项（CloudDrive2 + Docker）**：
+> 1. **不要直接用 `-v <宿主机挂载目录>/bdstore:/mnt/baidu:rslave` 挂载子目录**。宿主机重启时若 `bdstore` 早于 CloudDrive2 启动，`-v` 会自动在宿主机上 `mkdir -p` 创建出 `bdstore` 子目录，导致 CloudDrive2 挂载点非空而启动失败。
+> 2. **改为挂载已存在的 `<宿主机挂载目录>` 本身**，并用 `--mount type=bind,...,bind-propagation=rslave`（禁止 Docker 自动建宿主机目录，并确保 CloudDrive2 挂载后的 FUSE 自动传播进容器；Alpine 宿主机需确保该宿主机目录支持 `rshared` 传播）。
+> 3. **日常常驻容器绝不要带 `--init`**；不带 `--init` 启动时，`bdstore` 找不到 `.bdstore-format` 只会返回 `503` 并等待挂载就绪，不会写入任何文件或目录。
+
+**1) 首次一次性初始化 `.bdstore-format` 哨兵文件**
+
+确认 CloudDrive2 已正常挂载后，用 `--rm -it` 临时运行一次 `serve --init`（看到 `bdstore listening` 后按 `Ctrl+C` 退出，临时容器会自动删除）：
 
 ```sh
-docker run -d --name bdstore --restart unless-stopped \
-  -p <new port>:8080 \
-  -v <real addr>bdstore:/mnt/baidu:rslave \
+docker run --rm -it \
+  --mount type=bind,source=<宿主机挂载目录>,target=/mnt/baidu,bind-propagation=rslave \
   -v /var/lib/bdstore:/var/lib/bdstore \
-  -e BDSTORE_TOKEN="<custom token>" \
-  -e BDSTORE_PUBLIC_URL="<文件链接的url>" \
-  bdstore:latest \
-        --init
+  bdstore:latest serve --init
 ```
 
-> **重要（CloudDrive2 + Docker）**：宿主机通过 CloudDrive2 挂载的 FUSE 卷（如 `/mnt/baidu`）**务必**在 `-v` 参数末尾加上 `:rslave`（或 `:slave`）挂载传播选项（`-v /mnt/baidu:/mnt/baidu:rslave`）。否则当宿主机上的 CloudDrive2 重启或重新挂载网盘后，容器内将看到空目录或 `Transport endpoint is not connected`。
-
-后续日常启动（无需 `--init`）：
+**2) 日常启动（无需 `--init`）**
 
 ```sh
 docker run -d --name bdstore --restart unless-stopped \
-  -p <new port>:8080 \
-  -v <real addr>bdstore:/mnt/baidu:rslave \
+  -p <宿主机端口>:8080 \
+  --mount type=bind,source=<宿主机挂载目录>,target=/mnt/baidu,bind-propagation=rslave \
   -v /var/lib/bdstore:/var/lib/bdstore \
   -e BDSTORE_TOKEN="<custom token>" \
   -e BDSTORE_PUBLIC_URL="<文件链接的url>" \
   bdstore:latest
+```
+
+**3) Docker Compose 联合编排（让 `bdstore` 晚于 CloudDrive2 启动）**
+
+仓库已提供模板 `deploy/docker-compose.yml`：通过给 `clouddrive` 配置检测 `.bdstore-format` 的 `healthcheck`，并让 `bdstore` 配置 `depends_on: { clouddrive: { condition: service_healthy } }`，在执行 `docker compose up -d` 时严格等待 CloudDrive2 挂载完成后再启动 `bdstore`；同时使用 `create_host_path: false` + `propagation: rslave` 挂载宿主机目录，保证**即使宿主机重启由 `dockerd` 并行恢复容器**也不会污染 CloudDrive2 挂载目录。
+
+```sh
+# 首次部署：先启动 clouddrive → 一次性初始化 → 拉起全部服务
+CLOUDDRIVE_HOST_DIR=<宿主机挂载目录> \
+docker compose -f deploy/docker-compose.yml up -d clouddrive
+
+CLOUDDRIVE_HOST_DIR=<宿主机挂载目录> \
+docker compose -f deploy/docker-compose.yml run --rm --no-deps bdstore serve --init
+
+CLOUDDRIVE_HOST_DIR=<宿主机挂载目录> \
+BDSTORE_TOKEN="<custom token>" \
+BDSTORE_PUBLIC_URL="<文件链接的url>" \
+docker compose -f deploy/docker-compose.yml up -d
 ```
 
 ---
