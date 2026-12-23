@@ -1,20 +1,22 @@
 use crate::error::AppError;
-use crate::server::AppState;
+use crate::server::{extract_client_ip_info, AppState, DownloadPermit};
 use crate::storage::{sanitize_filename, validate_hash};
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, X_CONTENT_TYPE_OPTIONS,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_util::Stream;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::Deserialize;
-use std::io::SeekFrom;
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio_util::io::ReaderStream;
+use std::task::{Context, Poll};
 
 /// RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
 const URL_FILENAME_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -24,7 +26,21 @@ const URL_FILENAME_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
-const STREAM_BUFFER_CAPACITY: usize = 64 * 1024;
+const FALLBACK_CACHE_CONTROL: &str = "no-store";
+const STREAM_BUFFER_CAPACITY: usize = 256 * 1024;
+
+struct PermitStream<S> {
+    inner: Pin<Box<S>>,
+    _permit: DownloadPermit,
+}
+
+impl<S: Stream> Stream for PermitStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct FileQuery {
@@ -102,6 +118,30 @@ pub fn encode_url_filename(filename: &str) -> String {
     utf8_percent_encode(filename, URL_FILENAME_SET).to_string()
 }
 
+/// Returns whether `mime` is a safe browser-renderable media type (raster images and audio/video)
+/// that may default to `Content-Disposition: inline`.
+///
+/// All other types — including PDF, plain text (`.txt`, `.md`, `.log`), shell/code scripts
+/// (`.sh`, `.js`, `.py`), JSON/XML/HTML/SVG, documents, and binaries — default to
+/// `Content-Disposition: attachment` so opening their direct link triggers a download.
+pub fn is_inline_media_mime(mime: &str) -> bool {
+    let lower = mime.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+            | "image/apng"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+    ) || lower.starts_with("video/")
+        || lower.starts_with("audio/")
+}
+
 pub fn content_disposition_header(filename: &str, force_download: bool) -> String {
     let disp = if force_download {
         "attachment"
@@ -132,8 +172,9 @@ pub async fn get_file_short(
     Path(hash): Path<String>,
     Query(query): Query<FileQuery>,
     headers: HeaderMap,
+    extensions: Extensions,
 ) -> Result<Response, AppError> {
-    serve_file(state, hash, None, query, headers, false).await
+    serve_file(state, hash, None, query, headers, extensions, false).await
 }
 
 pub async fn get_file_named(
@@ -141,8 +182,9 @@ pub async fn get_file_named(
     Path((hash, name)): Path<(String, String)>,
     Query(query): Query<FileQuery>,
     headers: HeaderMap,
+    extensions: Extensions,
 ) -> Result<Response, AppError> {
-    serve_file(state, hash, Some(name), query, headers, false).await
+    serve_file(state, hash, Some(name), query, headers, extensions, false).await
 }
 
 pub async fn head_file_short(
@@ -150,8 +192,9 @@ pub async fn head_file_short(
     Path(hash): Path<String>,
     Query(query): Query<FileQuery>,
     headers: HeaderMap,
+    extensions: Extensions,
 ) -> Result<Response, AppError> {
-    serve_file(state, hash, None, query, headers, true).await
+    serve_file(state, hash, None, query, headers, extensions, true).await
 }
 
 pub async fn head_file_named(
@@ -159,8 +202,9 @@ pub async fn head_file_named(
     Path((hash, name)): Path<(String, String)>,
     Query(query): Query<FileQuery>,
     headers: HeaderMap,
+    extensions: Extensions,
 ) -> Result<Response, AppError> {
-    serve_file(state, hash, Some(name), query, headers, true).await
+    serve_file(state, hash, Some(name), query, headers, extensions, true).await
 }
 
 async fn serve_file(
@@ -169,30 +213,87 @@ async fn serve_file(
     url_filename: Option<String>,
     query: FileQuery,
     headers: HeaderMap,
+    extensions: Extensions,
     head_only: bool,
 ) -> Result<Response, AppError> {
     validate_hash(&hash)?;
-
-    let (mut file, total_len) = state.storage.open_blob(&hash).await?;
+    let peer_ip = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
+    let client = extract_client_ip_info(state.trust_proxy_headers, peer_ip, &headers);
+    // Bound all public FUSE operations (including HEAD and If-None-Match stat probes)
+    // globally and per-IP so unauthenticated floods/trickle attacks cannot starve downloads.
+    let download_permit = state.acquire_download_permit(client).await?;
 
     let etag_header = HeaderValue::from_str(&format!("\"{hash}\""))
         .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    // Fast path for conditional 304 Not Modified: stat-only on public read pool.
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
         if etag_matches(inm, &hash) {
+            let _ = state.storage.blob_len_public(&hash).await?;
             let mut resp = StatusCode::NOT_MODIFIED.into_response();
             resp.headers_mut().insert(ETAG, etag_header);
             resp.headers_mut().insert(
                 CACHE_CONTROL,
                 HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
             );
+            resp.headers_mut()
+                .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
             return Ok(resp);
         }
     }
 
-    // Metadata fallback chain: SQLite -> netdisk .meta.json -> sanitized URL filename / hash defaults.
-    let meta = match state.index_get(hash.clone()).await.ok().flatten() {
-        Some(m) => Some(m),
-        None => state.storage.read_meta(&hash).await.ok(),
+    // Validate Range immediately alongside blob stat/open on the isolated read pool:
+    // - HEAD uses stat-only and rejects invalid Range before querying SQLite.
+    // - GET opens, validates Range, pre-seeks on Partial, and closes inline on 416 or 0-byte full
+    //   responses so invalid Range bursts never touch SQLite or spill onto `FuseCloser`.
+    let range_header = headers
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let (file_opt, total_len, range_outcome) = if head_only {
+        let len = state.storage.blob_len_public(&hash).await?;
+        let outcome = match range_header.as_deref() {
+            Some(r) => parse_byte_range(r, len)?,
+            None => ByteRangeOutcome::Full,
+        };
+        (None, len, outcome)
+    } else {
+        state
+            .storage
+            .open_blob_for_range(&hash, range_header)
+            .await?
+    };
+
+    // Metadata fallback chain: SQLite -> netdisk .meta.json (on public read pool) -> fallback defaults.
+    // Propagate transient FUSE/mount/throttle errors instead of serving wrong MIME/filename with
+    // `immutable` 1-year caching.
+    let (meta, cacheable_immutable) = match state.index_get(hash.clone()).await {
+        Ok(Some(m)) => (Some(m), true),
+        Ok(None) => match state.storage.read_meta_public(&hash).await {
+            Ok(m) => (Some(m), true),
+            Err(AppError::NotFound(_)) => (None, false),
+            Err(err @ (AppError::MountUnavailable(_)
+                | AppError::StorageTimeout(_)
+                | AppError::TooManyRequests(_))) => return Err(err),
+            Err(err) => {
+                tracing::warn!(hash = %hash, error = %err, "serving blob with fallback metadata (non-cacheable)");
+                (None, false)
+            }
+        },
+        Err(index_err) => {
+            tracing::warn!(hash = %hash, error = %index_err, "SQLite index lookup failed; falling back to storage metadata");
+            match state.storage.read_meta_public(&hash).await {
+                Ok(m) => (Some(m), true),
+                Err(AppError::NotFound(_)) => (None, false),
+                Err(err @ (AppError::MountUnavailable(_)
+                    | AppError::StorageTimeout(_)
+                    | AppError::TooManyRequests(_))) => return Err(err),
+                Err(err) => {
+                    tracing::warn!(hash = %hash, error = %err, "storage metadata fallback also failed; serving non-cacheable fallback");
+                    (None, false)
+                }
+            }
+        }
     };
 
     let (filename, mime) = match meta {
@@ -207,34 +308,43 @@ async fn serve_file(
     };
     let content_type = HeaderValue::from_str(&mime)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-
-    let force_download = matches!(query.download.as_deref(), Some("1" | "true" | "yes"));
-    let disposition = content_disposition_header(&filename, force_download);
-
-    let range_outcome = match headers.get(RANGE).and_then(|v| v.to_str().ok()) {
-        Some(r) => parse_byte_range(r, total_len)?,
-        None => ByteRangeOutcome::Full,
+    let csp = "sandbox";
+    let cache_control = if cacheable_immutable {
+        IMMUTABLE_CACHE_CONTROL
+    } else {
+        FALLBACK_CACHE_CONTROL
     };
+
+    let force_download = !is_inline_media_mime(&mime)
+        || matches!(query.download.as_deref(), Some("1" | "true" | "yes"));
+    let disposition = content_disposition_header(&filename, force_download);
 
     let mut builder = Response::builder()
         .header(CONTENT_TYPE, content_type)
         .header(CONTENT_DISPOSITION, disposition)
         .header(ETAG, etag_header)
-        .header(CACHE_CONTROL, IMMUTABLE_CACHE_CONTROL)
+        .header(CACHE_CONTROL, cache_control)
         .header(ACCEPT_RANGES, "bytes")
         .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(CONTENT_SECURITY_POLICY, "sandbox");
+        .header(REFERRER_POLICY, "no-referrer")
+        .header(CONTENT_SECURITY_POLICY, csp);
 
     let response = match range_outcome {
         ByteRangeOutcome::Full => {
             builder = builder
                 .status(StatusCode::OK)
                 .header(CONTENT_LENGTH, total_len);
-            if head_only {
-                builder.body(Body::empty())
-            } else {
-                let stream = ReaderStream::with_capacity(file, STREAM_BUFFER_CAPACITY);
-                builder.body(Body::from_stream(stream))
+            match file_opt {
+                Some(reader) => {
+                    // Bound read buffer to `total_len` (avoiding 256 KiB over-allocation on
+                    // small files) and close the FUSE handle inline on the final chunk.
+                    let stream = PermitStream {
+                        inner: Box::pin(reader.into_stream(Some(total_len), STREAM_BUFFER_CAPACITY)),
+                        _permit: download_permit,
+                    };
+                    builder.body(Body::from_stream(stream))
+                }
+                None => builder.body(Body::empty()),
             }
         }
         ByteRangeOutcome::Partial { start, end } => {
@@ -243,13 +353,17 @@ async fn serve_file(
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(CONTENT_LENGTH, slice_len)
                 .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"));
-            if head_only {
-                builder.body(Body::empty())
-            } else {
-                file.seek(SeekFrom::Start(start)).await?;
-                let limited = file.take(slice_len);
-                let stream = ReaderStream::with_capacity(limited, STREAM_BUFFER_CAPACITY);
-                builder.body(Body::from_stream(stream))
+            match file_opt {
+                Some(reader) => {
+                    let stream = PermitStream {
+                        inner: Box::pin(
+                            reader.into_stream(Some(slice_len), STREAM_BUFFER_CAPACITY),
+                        ),
+                        _permit: download_permit,
+                    };
+                    builder.body(Body::from_stream(stream))
+                }
+                None => builder.body(Body::empty()),
             }
         }
     }
@@ -324,6 +438,50 @@ mod tests {
         assert!(etag_matches("*", h));
         assert!(!etag_matches("\"other\"", h));
         assert!(!etag_matches("abcd", h));
+    }
+
+    #[test]
+    fn only_safe_media_mimes_default_to_inline() {
+        for inline_mime in [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "image/avif",
+            "image/bmp",
+            "image/x-icon",
+            "video/mp4",
+            "video/webm",
+            "audio/mpeg",
+            "audio/ogg",
+        ] {
+            assert!(
+                is_inline_media_mime(inline_mime),
+                "expected {inline_mime} to allow inline"
+            );
+        }
+
+        for download_mime in [
+            "application/pdf",
+            "text/plain",
+            "text/x-sh",
+            "application/x-sh",
+            "text/html",
+            "image/svg+xml",
+            "application/json",
+            "application/xml",
+            "text/xml",
+            "text/markdown",
+            "text/javascript",
+            "application/javascript",
+            "text/css",
+            "application/octet-stream",
+        ] {
+            assert!(
+                !is_inline_media_mime(download_mime),
+                "expected {download_mime} to force attachment download"
+            );
+        }
     }
 
     #[test]

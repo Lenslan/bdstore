@@ -1,0 +1,10 @@
+/var/log/bdstore.log {
+    daily
+    maxsize 20M
+    rotate 3
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

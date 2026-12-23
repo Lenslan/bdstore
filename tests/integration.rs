@@ -36,15 +36,10 @@ impl TestServer {
         token: Option<String>,
         max_upload_bytes: Option<u64>,
     ) -> Self {
-        let cfg = ServeConfig {
-            listen: "127.0.0.1:0".into(),
-            storage_dir,
-            data_dir,
-            public_url: None,
-            token,
-            init,
-            max_upload_bytes,
-        };
+        let mut cfg = ServeConfig::default_for_paths(storage_dir, data_dir);
+        cfg.init = init;
+        cfg.token = token;
+        cfg.max_upload_bytes = max_upload_bytes;
         let state = init_app_state(&cfg)
             .await
             .expect("failed to initialize app state");
@@ -172,6 +167,125 @@ async fn wait_for_reindex_idle(
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn test_non_media_direct_links_force_attachment_download() {
+    let storage_dir = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
+    let server = TestServer::start(
+        storage_dir.path().to_path_buf(),
+        data_dir.path().to_path_buf(),
+        true,
+        None,
+        None,
+    )
+    .await;
+    let client = http_client();
+    wait_for_reindex_idle(&client, &server, None, Some(0)).await;
+
+    // Non-media types (PDF, txt, sh, html, svg, json) MUST default to Content-Disposition: attachment
+    let attachment_cases: [(&str, &str, &[u8]); 6] = [
+        (
+            "%E4%BA%A7%E5%93%81%E6%89%8B%E5%86%8C.pdf",
+            "产品手册.pdf",
+            b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF",
+        ),
+        ("notes.txt", "notes.txt", b"plain text content"),
+        ("deploy.sh", "deploy.sh", b"#!/bin/sh\necho hi\n"),
+        ("page.html", "page.html", b"<html><body>hi</body></html>"),
+        (
+            "icon.svg",
+            "icon.svg",
+            b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+        ),
+        ("config.json", "config.json", b"{\"ok\":true}"),
+    ];
+
+    for (encoded_name, expected_name, payload) in attachment_cases {
+        let upload_resp = client
+            .put(server.url("/api/files/raw"))
+            .header("X-Filename", encoded_name)
+            .body(payload.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::CREATED);
+        let uploaded: FileResponse = upload_resp.json().await.unwrap();
+
+        for path in [
+            format!("/f/{}", uploaded.hash),
+            format!("/f/{}/{encoded_name}", uploaded.hash),
+        ] {
+            let resp = client.get(server.url(&path)).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cd = resp
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(
+                cd.starts_with("attachment; "),
+                "expected {expected_name} ({path}) to force attachment download, got: {cd}"
+            );
+            assert_eq!(parse_filename_from_cd(cd).as_deref(), Some(expected_name));
+            assert_eq!(
+                resp.headers().get(CONTENT_SECURITY_POLICY).unwrap(),
+                "sandbox"
+            );
+            assert_eq!(resp.bytes().await.unwrap().as_ref(), payload);
+        }
+    }
+
+    // Safe raster image (PNG) and video (MP4) still default to inline unless ?download=1 is set
+    for (name, bytes) in [
+        ("photo.png", vec![0x89, b'P', b'N', b'G']),
+        ("clip.mp4", b"fake-mp4-bytes".to_vec()),
+    ] {
+        let resp = client
+            .put(server.url("/api/files/raw"))
+            .header("X-Filename", name)
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        let file: FileResponse = resp.json().await.unwrap();
+
+        let inline_get = client
+            .get(server.url(&format!("/f/{}", file.hash)))
+            .send()
+            .await
+            .unwrap();
+        let inline_cd = inline_get
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            inline_cd.starts_with("inline; "),
+            "expected {name} to remain inline by default, got: {inline_cd}"
+        );
+
+        let dl_get = client
+            .get(server.url(&format!("/f/{}?download=1", file.hash)))
+            .send()
+            .await
+            .unwrap();
+        let dl_cd = dl_get
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            dl_cd.starts_with("attachment; "),
+            "expected {name}?download=1 to force attachment, got: {dl_cd}"
+        );
+    }
+
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -884,3 +998,186 @@ async fn test_max_upload_bytes_and_invalid_inputs() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_concurrent_upload_delete_and_read_stay_consistent() {
+    let storage_dir = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
+    let server = TestServer::start(
+        storage_dir.path().to_path_buf(),
+        data_dir.path().to_path_buf(),
+        true,
+        None,
+        None,
+    )
+    .await;
+    let client = http_client();
+    wait_for_reindex_idle(&client, &server, None, Some(0)).await;
+
+    let payload = b"concurrent-upload-delete-consistency-payload".to_vec();
+    let hash = sha256_hex(&payload);
+    let base = server.base_url.clone();
+
+    let mut tasks = Vec::new();
+    for i in 0..24usize {
+        let client = client.clone();
+        let base = base.clone();
+        let payload = payload.clone();
+        let hash = hash.clone();
+        tasks.push(tokio::spawn(async move {
+            if i % 2 == 0 {
+                let resp = client
+                    .put(format!("{base}/api/files/raw"))
+                    .header("X-Filename", format!("race-{i}.bin"))
+                    .body(payload)
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(
+                    resp.status() == StatusCode::CREATED || resp.status() == StatusCode::OK,
+                    "unexpected upload status: {}",
+                    resp.status()
+                );
+            } else {
+                let resp = client
+                    .delete(format!("{base}/api/files/{hash}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(
+                    resp.status() == StatusCode::OK || resp.status() == StatusCode::NOT_FOUND,
+                    "unexpected delete status: {}",
+                    resp.status()
+                );
+            }
+        }));
+    }
+
+    for t in tasks {
+        t.await.unwrap();
+    }
+
+    // After all concurrent ops settle, storage and SQLite index MUST agree on existence.
+    let blob_exists = storage_dir
+        .path()
+        .join("objects")
+        .join(&hash[0..2])
+        .join(&hash[2..4])
+        .join(format!("{hash}.blob"))
+        .is_file();
+    let listed: ListResponse = client
+        .get(server.url("/api/files"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let in_index = listed.items.iter().any(|i| i.hash == hash);
+    assert_eq!(
+        blob_exists, in_index,
+        "storage blob existence ({blob_exists}) and SQLite index ({in_index}) diverged"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_post_mount_auto_reindex_and_corrupt_sqlite_recovery() {
+    let storage_dir = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
+    let client = http_client();
+
+    // Seed storage with 1 file, then remove marker to simulate starting before CloudDrive2 mounts.
+    let payload = b"late-mount-recovery-file";
+    let hash = sha256_hex(payload);
+    let shard = storage_dir
+        .path()
+        .join("objects")
+        .join(&hash[0..2])
+        .join(&hash[2..4]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(format!("{hash}.blob")), payload).unwrap();
+    let meta = FileMeta {
+        hash: hash.clone(),
+        filename: "late-mount.txt".into(),
+        size: payload.len() as u64,
+        mime: "text/plain".into(),
+        created_at: "2026-12-20T00:00:00Z".into(),
+    };
+    std::fs::write(
+        shard.join(format!("{hash}.meta.json")),
+        serde_json::to_vec_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+
+    // Also plant a corrupt local index.db to verify startup self-healing.
+    std::fs::write(data_dir.path().join("index.db"), b"corrupt-sqlite-header").unwrap();
+
+    // Start server while .bdstore-format marker is absent (init: false).
+    let server = TestServer::start(
+        storage_dir.path().to_path_buf(),
+        data_dir.path().to_path_buf(),
+        false,
+        None,
+        None,
+    )
+    .await;
+
+    // Attempting to initialize a second AppState on the same data_dir must fail with Conflict.
+    let dup_cfg =
+        ServeConfig::default_for_paths(storage_dir.path().to_path_buf(), data_dir.path().to_path_buf());
+    assert!(init_app_state(&dup_cfg).await.is_err());
+
+    // Initially unmounted -> 503
+    let down = client.get(server.url("/healthz")).send().await.unwrap();
+    assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // CloudDrive2 mount appears later (marker becomes visible)
+    std::fs::write(
+        storage_dir.path().join(FORMAT_MARKER),
+        r#"{"version":1,"created_at":"2026-12-20T00:00:00Z"}"#,
+    )
+    .unwrap();
+
+    // Even if an early upload lands before /healthz is polled, the pending initial reindex
+    // MUST still run and recover pre-existing netdisk files alongside the new upload.
+    let early_payload = b"early-upload-before-initial-reindex";
+    let early_resp = client
+        .put(server.url("/api/files/raw"))
+        .header("X-Filename", "early.txt")
+        .body(early_payload.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(early_resp.status(), StatusCode::CREATED);
+    let early_file: FileResponse = early_resp.json().await.unwrap();
+
+    let up = client.get(server.url("/healthz")).send().await.unwrap();
+    assert_eq!(up.status(), StatusCode::OK);
+
+    let status = wait_for_reindex_idle(&client, &server, None, Some(2)).await;
+    assert_eq!(status.indexed_files, 2);
+
+    let listed: ListResponse = client
+        .get(server.url("/api/files"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.total, 2);
+    assert!(listed.items.iter().any(|i| i.hash == hash && i.filename == "late-mount.txt"));
+    assert!(listed
+        .items
+        .iter()
+        .any(|i| i.hash == early_file.hash && i.filename == "early.txt"));
+
+    server.shutdown().await;
+}
+

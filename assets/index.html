@@ -899,7 +899,10 @@
       <div id="progressBox" class="progress-box" aria-live="polite">
         <div class="progress-meta">
           <span id="progressFilename" class="progress-filename">准备上传...</span>
-          <span id="progressPct" class="progress-pct">0%</span>
+          <div class="result-actions">
+            <span id="progressPct" class="progress-pct">0%</span>
+            <button id="cancelUploadBtn" class="btn btn-sm btn-danger" type="button">取消</button>
+          </div>
         </div>
         <div class="progress-track">
           <div id="progressFill" class="progress-fill"></div>
@@ -957,6 +960,9 @@
         listRequestId: 0,
         uploadQueue: [],
         uploading: false,
+        activeUploadXhr: null,
+        activePrecheckController: null,
+        uploadCancelEpoch: 0,
         uploadDoneCount: 0,
         uploadTotalCount: 0,
         dragDepth: 0
@@ -981,6 +987,7 @@
         progressFilename: document.getElementById('progressFilename'),
         progressPct: document.getElementById('progressPct'),
         progressFill: document.getElementById('progressFill'),
+        cancelUploadBtn: document.getElementById('cancelUploadBtn'),
         resultsWrapper: document.getElementById('resultsWrapper'),
         resultsList: document.getElementById('resultsList'),
         clearResultsBtn: document.getElementById('clearResultsBtn'),
@@ -994,9 +1001,18 @@
         toastStack: document.getElementById('toastStack')
       };
 
+      function isValidToken(value) {
+        return /^[\x21-\x7E]+$/.test(value);
+      }
+
       function getToken() {
         try {
-          return (localStorage.getItem(TOKEN_KEY) || '').trim();
+          var raw = (localStorage.getItem(TOKEN_KEY) || '').trim();
+          if (raw && !isValidToken(raw)) {
+            localStorage.removeItem(TOKEN_KEY);
+            return '';
+          }
+          return raw;
         } catch (_) {
           return '';
         }
@@ -1021,13 +1037,28 @@
         el.tokenDot.classList.toggle('active', has);
       }
 
+      function isPlaintextRemoteHttp() {
+        var proto = window.location && window.location.protocol;
+        var host = (window.location && window.location.hostname || '').toLowerCase();
+        if (proto !== 'http:') {
+          return false;
+        }
+        return host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]' && host !== '::1';
+      }
+
       function openTokenPanel(reasonText, isWarn) {
         var wasOpen = el.tokenPanel.classList.contains('open');
+        var insecureHttp = isPlaintextRemoteHttp();
+        var warnFlag = Boolean(isWarn) || insecureHttp;
         el.tokenPanel.classList.add('open');
-        el.tokenPanel.classList.toggle('warn', Boolean(isWarn));
-        el.tokenHint.classList.toggle('warn', Boolean(isWarn));
-        el.tokenHint.textContent = reasonText ||
+        el.tokenPanel.classList.toggle('warn', warnFlag);
+        el.tokenHint.classList.toggle('warn', warnFlag);
+        var baseText = reasonText ||
           '如果服务端配置了 --token，请在此填写 Bearer Token（仅保存在当前浏览器 localStorage）。';
+        if (insecureHttp) {
+          baseText += ' 注意：当前通过明文 HTTP 访问非本机地址，Token 将明文传输，建议改用 HTTPS 或 Tailscale 等加密隧道。';
+        }
+        el.tokenHint.textContent = baseText;
         if (!wasOpen) {
           el.tokenInput.value = getToken();
           el.tokenInput.focus();
@@ -1162,7 +1193,8 @@
       function buildMarkdown(item) {
         var safeName = String(item.filename || 'file').replace(/[\[\]]/g, '\\$&');
         var url = String(item.url || '');
-        var isImage = typeof item.mime === 'string' && item.mime.indexOf('image/') === 0;
+        var mime = typeof item.mime === 'string' ? item.mime.toLowerCase() : '';
+        var isImage = mime.indexOf('image/') === 0 && mime !== 'image/svg+xml';
         return (isImage ? '!' : '') + '[' + safeName + '](' + url + ')';
       }
 
@@ -1446,7 +1478,7 @@
         el.filesContainer.replaceChildren(table);
       }
 
-      async function loadFiles() {
+      async function loadFiles(retried) {
         var reqId = ++state.listRequestId;
         var params = new URLSearchParams();
         if (state.query) {
@@ -1479,9 +1511,9 @@
 
           state.total = typeof data.total === 'number' ? data.total : 0;
           state.offset = typeof data.offset === 'number' ? data.offset : state.offset;
-          if (state.total > 0 && state.offset >= state.total) {
+          if (!retried && state.total > 0 && state.offset >= state.total) {
             state.offset = Math.floor((state.total - 1) / PAGE_LIMIT) * PAGE_LIMIT;
-            loadFiles();
+            loadFiles(true);
             return;
           }
           renderFilesTable(data.items || []);
@@ -1637,6 +1669,9 @@
         }
 
         el.resultsList.insertBefore(card, el.resultsList.firstChild);
+        while (el.resultsList.children.length > 100) {
+          el.resultsList.removeChild(el.resultsList.lastChild);
+        }
       }
 
       function appendUploadErrorCard(filename, errorMessage) {
@@ -1668,6 +1703,68 @@
         card.appendChild(msg);
 
         el.resultsList.insertBefore(card, el.resultsList.firstChild);
+        while (el.resultsList.children.length > 100) {
+          el.resultsList.removeChild(el.resultsList.lastChild);
+        }
+      }
+
+      var CLIENT_HASH_MAX_BYTES = 64 * 1024 * 1024;
+
+      async function tryPrecheckDedupBrowser(file, cancelEpoch) {
+        if (!file || file.size > CLIENT_HASH_MAX_BYTES) {
+          return { hit: false, unauthorized: false, cancelled: false };
+        }
+        if (!window.crypto || !window.crypto.subtle || typeof file.arrayBuffer !== 'function') {
+          return { hit: false, unauthorized: false, cancelled: false };
+        }
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+        state.activePrecheckController = controller;
+        try {
+          var buf = await file.arrayBuffer();
+          if (cancelEpoch !== state.uploadCancelEpoch) {
+            return { hit: false, unauthorized: false, cancelled: true };
+          }
+          var digest = await window.crypto.subtle.digest('SHA-256', buf);
+          if (cancelEpoch !== state.uploadCancelEpoch) {
+            return { hit: false, unauthorized: false, cancelled: true };
+          }
+          var bytes = new Uint8Array(digest);
+          var hex = '';
+          for (var i = 0; i < bytes.length; i += 1) {
+            hex += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
+          }
+          var fetchOpts = {
+            headers: authHeaders(),
+            cache: 'no-store'
+          };
+          if (controller) {
+            fetchOpts.signal = controller.signal;
+          }
+          var res = await fetch('/api/files/' + hex + '?verify=1', fetchOpts);
+          if (cancelEpoch !== state.uploadCancelEpoch) {
+            return { hit: false, unauthorized: false, cancelled: true };
+          }
+          if (res.status === 401) {
+            return { hit: false, unauthorized: true, cancelled: false };
+          }
+          if (res.status === 200) {
+            var data = await parseJsonSafe(res);
+            if (data && data.hash === hex && data.size === file.size) {
+              data.deduplicated = true;
+              return { hit: true, unauthorized: false, cancelled: false, data: data };
+            }
+          }
+        } catch (err) {
+          if (cancelEpoch !== state.uploadCancelEpoch || (err && err.name === 'AbortError')) {
+            return { hit: false, unauthorized: false, cancelled: true };
+          }
+          // Fall back cleanly to standard upload if browser hashing or precheck fails.
+        } finally {
+          if (state.activePrecheckController === controller) {
+            state.activePrecheckController = null;
+          }
+        }
+        return { hit: false, unauthorized: false, cancelled: false };
       }
 
       function makePasteFilename(file) {
@@ -1722,15 +1819,42 @@
         el.progressFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
       }
 
-      function uploadSingleFile(entry, index, total) {
+      async function uploadSingleFile(entry, index, total) {
+        var file = entry.file;
+        var filename = entry.name || file.name || 'unnamed.bin';
+        var prefix = total > 1 ? '(' + index + '/' + total + ') ' : '';
+        var cancelEpoch = state.uploadCancelEpoch;
+
+        if (window.crypto && window.crypto.subtle && file.size <= CLIENT_HASH_MAX_BYTES) {
+          updateProgress(prefix + '正在校验秒传：' + filename, 0, formatBytes(file.size));
+          var pre = await tryPrecheckDedupBrowser(file, cancelEpoch);
+          if (pre.cancelled || cancelEpoch !== state.uploadCancelEpoch) {
+            appendUploadErrorCard(filename, '上传已取消。');
+            return { ok: false, unauthorized: false };
+          }
+          if (pre.unauthorized) {
+            appendUploadErrorCard(filename, '未授权（401），请先配置正确的 Bearer Token。');
+            handleUnauthorized('上传文件');
+            return { ok: false, unauthorized: true };
+          }
+          if (pre.hit && pre.data) {
+            updateProgress(prefix + '秒传命中：' + filename, 100, formatBytes(file.size));
+            appendUploadResultCard(pre.data);
+            return { ok: true, unauthorized: false };
+          }
+        }
+
+        if (cancelEpoch !== state.uploadCancelEpoch) {
+          appendUploadErrorCard(filename, '上传已取消。');
+          return { ok: false, unauthorized: false };
+        }
+
         return new Promise(function (resolve) {
-          var file = entry.file;
-          var filename = entry.name || file.name || 'unnamed.bin';
-          var prefix = total > 1 ? '(' + index + '/' + total + ') ' : '';
           updateProgress(prefix + '正在上传：' + filename, 0, '0 B / ' + formatBytes(file.size));
 
           try {
             var xhr = new XMLHttpRequest();
+            state.activeUploadXhr = xhr;
             xhr.open('POST', '/api/files', true);
             var token = getToken();
             if (token) {
@@ -1747,6 +1871,7 @@
             };
 
             xhr.onload = function () {
+              state.activeUploadXhr = null;
               var data = null;
               try {
                 data = JSON.parse(xhr.responseText);
@@ -1776,12 +1901,14 @@
             };
 
             xhr.onerror = function () {
+              state.activeUploadXhr = null;
               appendUploadErrorCard(filename, '网络中断或连接服务端失败。');
               showToast(filename + ' 上传失败：网络错误', 'err');
               resolve({ ok: false, unauthorized: false });
             };
 
             xhr.onabort = function () {
+              state.activeUploadXhr = null;
               appendUploadErrorCard(filename, '上传已取消。');
               resolve({ ok: false, unauthorized: false });
             };
@@ -1790,6 +1917,7 @@
             formData.append('file', file, filename);
             xhr.send(formData);
           } catch (err) {
+            state.activeUploadXhr = null;
             var errText = (err && err.message) ? ('请求异常：' + err.message) : '请求初始化失败，请检查 Token 是否有效。';
             appendUploadErrorCard(filename, errText);
             showToast(filename + ' 上传失败：' + errText, 'err');
@@ -1974,6 +2102,18 @@
         el.resultsWrapper.classList.remove('has-items');
       });
 
+      el.cancelUploadBtn.addEventListener('click', function () {
+        state.uploadCancelEpoch += 1;
+        state.uploadQueue = [];
+        if (state.activePrecheckController) {
+          state.activePrecheckController.abort();
+        }
+        if (state.activeUploadXhr) {
+          state.activeUploadXhr.abort();
+        }
+        showToast('已取消剩余上传');
+      });
+
       el.searchInput.addEventListener('input', function () {
         var val = el.searchInput.value.trim();
         el.searchClearBtn.classList.toggle('visible', el.searchInput.value.length > 0);
@@ -1984,7 +2124,7 @@
           state.query = val;
           state.offset = 0;
           loadFiles();
-        }, 250);
+        }, 300);
       });
 
       el.searchClearBtn.addEventListener('click', function () {

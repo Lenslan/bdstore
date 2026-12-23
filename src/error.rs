@@ -17,14 +17,26 @@ pub enum AppError {
     #[error("File not found: {0}")]
     NotFound(String),
 
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
     #[error("Upload exceeds maximum size of {0} bytes")]
     PayloadTooLarge(u64),
 
     #[error("Range not satisfiable")]
     RangeNotSatisfiable { total: u64 },
 
+    #[error("Too many concurrent requests: {0}")]
+    TooManyRequests(String),
+
+    #[error("Insufficient local staging storage: {0}")]
+    InsufficientStorage(String),
+
     #[error("Storage mount unavailable: {0}")]
     MountUnavailable(String),
+
+    #[error("Storage operation timed out: {0}")]
+    StorageTimeout(String),
 
     #[error("Internal error: {0}")]
     Internal(String),
@@ -43,14 +55,42 @@ impl AppError {
             AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             AppError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            AppError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             AppError::PayloadTooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
             AppError::RangeNotSatisfiable { .. } => {
                 (StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable")
             }
+            AppError::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests"),
+            AppError::InsufficientStorage(_) => {
+                (StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage")
+            }
             AppError::MountUnavailable(_) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "mount_unavailable")
             }
+            AppError::StorageTimeout(_) => (StatusCode::GATEWAY_TIMEOUT, "storage_timeout"),
             AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        }
+    }
+
+    pub fn public_message(&self) -> String {
+        match self {
+            AppError::MountUnavailable(_) => {
+                "Storage mount is currently unavailable".to_string()
+            }
+            AppError::StorageTimeout(_) => {
+                "Storage backend timed out; please retry later".to_string()
+            }
+            AppError::TooManyRequests(_) => {
+                "Too many concurrent requests; please retry later".to_string()
+            }
+            AppError::InsufficientStorage(_) => {
+                "Local staging capacity limit reached; please retry later".to_string()
+            }
+            AppError::Internal(_) => "Internal server error".to_string(),
+            AppError::RangeNotSatisfiable { .. } => {
+                "Requested byte range is not satisfiable".to_string()
+            }
+            other => other.to_string(),
         }
     }
 }
@@ -58,12 +98,29 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
+        match &self {
+            AppError::Internal(detail) => {
+                tracing::error!(code, error = %detail, "request failed with internal error");
+            }
+            AppError::MountUnavailable(detail) => {
+                tracing::warn!(code, error = %detail, "request rejected: mount unavailable");
+            }
+            AppError::StorageTimeout(detail) => {
+                tracing::warn!(code, error = %detail, "request timed out on storage backend");
+            }
+            AppError::InsufficientStorage(detail) | AppError::TooManyRequests(detail) => {
+                tracing::warn!(code, error = %detail, "request throttled");
+            }
+            _ => {}
+        }
+
+        let public_msg = self.public_message();
         if let AppError::RangeNotSatisfiable { total } = self {
             let mut resp = (
                 status,
                 Json(ErrorBody {
                     error: code,
-                    message: "Requested byte range is not satisfiable".to_string(),
+                    message: public_msg,
                 }),
             )
                 .into_response();
@@ -75,7 +132,7 @@ impl IntoResponse for AppError {
         }
         let body = ErrorBody {
             error: code,
-            message: self.to_string(),
+            message: public_msg,
         };
         (status, Json(body)).into_response()
     }
@@ -132,6 +189,29 @@ mod tests {
             AppError::Internal("boom".into()).status_and_code(),
             (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         );
+        assert_eq!(
+            AppError::StorageTimeout("fuse hung".into()).status_and_code(),
+            (StatusCode::GATEWAY_TIMEOUT, "storage_timeout")
+        );
+        assert_eq!(
+            AppError::TooManyRequests("busy".into()).status_and_code(),
+            (StatusCode::TOO_MANY_REQUESTS, "too_many_requests")
+        );
+        assert_eq!(
+            AppError::InsufficientStorage("quota".into()).status_and_code(),
+            (StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage")
+        );
+        assert_eq!(
+            AppError::Conflict("exists".into()).status_and_code(),
+            (StatusCode::CONFLICT, "conflict")
+        );
+
+        assert!(!AppError::Internal("/secret/path/db".into())
+            .public_message()
+            .contains("/secret/path/db"));
+        assert!(!AppError::MountUnavailable("/mnt/secret/.bdstore-format".into())
+            .public_message()
+            .contains("/mnt/secret"));
 
         let resp = AppError::RangeNotSatisfiable { total: 100 }.into_response();
         assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);

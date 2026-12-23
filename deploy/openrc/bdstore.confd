@@ -3,8 +3,9 @@
 # Copy this file to /etc/conf.d/bdstore and adjust paths / options before
 # starting the service (`rc-service bdstore start`).
 
-# HTTP listen address (default: 0.0.0.0:8080)
-BDSTORE_LISTEN="0.0.0.0:8080"
+# HTTP listen address (defaults to localhost-only for safety; set to "0.0.0.0:8080" or your
+# Tailscale IP together with BDSTORE_TOKEN when exposing beyond localhost).
+BDSTORE_LISTEN="127.0.0.1:8080"
 
 # CloudDrive2 / Baidu Netdisk FUSE storage directory (source of truth).
 # Must be initialized once with:
@@ -20,14 +21,51 @@ BDSTORE_DATA_DIR="/var/lib/bdstore"
 
 # Optional Bearer token protecting all /api/* management & upload routes.
 # Strongly recommended if accessed via a browser or exposed beyond localhost.
+# IMPORTANT: keep this file mode 0600 (`chmod 600 /etc/conf.d/bdstore`) when setting BDSTORE_TOKEN.
 # BDSTORE_TOKEN="replace-with-a-strong-random-token"
 
 # Optional maximum single-file upload size in bytes (leave unset for unlimited).
 # Example: 10 GiB = 10737418240
 # BDSTORE_MAX_UPLOAD_BYTES="10737418240"
 
-# Optional tracing log filter (default: bdstore=info,tower_http=info)
-# RUST_LOG="bdstore=info,tower_http=info"
+# Maximum total local staging disk bytes across all concurrent uploads (default: 8 GiB, 0 = unlimited).
+# BDSTORE_MAX_STAGING_BYTES="8589934592"
 
-# Log file path written by OpenRC supervise-daemon
+# Minimum free bytes reserved on the local --data-dir filesystem before rejecting uploads (default: 256 MiB, 0 = disabled).
+# BDSTORE_MIN_FREE_DISK_BYTES="268435456"
+
+# Maximum concurrent uploads / download streams (defaults: 8 / 64).
+# BDSTORE_MAX_CONCURRENT_UPLOADS="8"
+# BDSTORE_MAX_CONCURRENT_DOWNLOADS="64"
+
+# Per-operation / stall timeout in seconds for CloudDrive2 FUSE I/O (default: 60).
+# BDSTORE_FUSE_TIMEOUT_SECS="60"
+
+# Dedicated OS worker threads for FUSE storage I/O (default: 24, split across isolated read & write pools).
+# BDSTORE_FUSE_WORKERS="24"
+
+# Maximum concurrent TCP connections accepted by the HTTP server (default: 512).
+# BDSTORE_MAX_CONNECTIONS="512"
+
+# Allowed CORS origins (comma-separated, e.g. "https://app.example.com" or "*").
+# Leave empty for same-origin only (recommended).
+# BDSTORE_CORS_ORIGINS=""
+
+# Set to "true" ONLY when bdstore is bound to loopback/isolated proxy network behind a trusted
+# reverse proxy (Nginx/Caddy) — do NOT enable while listening on 0.0.0.0 on a shared LAN/VPC!
+# Uses the rightmost non-loopback X-Forwarded-For IP. If behind CDN -> Nginx (e.g. Cloudflare ->
+# Nginx), configure Nginx `real_ip_header` so Nginx appends the real client IP on the right.
+# BDSTORE_TRUST_PROXY_HEADERS="false"
+
+# Allow --init and runtime serving on a local Linux filesystem (default: false; unsafe for FUSE mounts).
+# BDSTORE_ALLOW_LOCAL_FS="false"
+
+# Optional non-root service user (e.g. "bdstore:bdstore"); ensure CloudDrive2 FUSE allows access
+# (e.g. allow_other) and run `--init` as that user (or one-time `chown` on existing data_dir files).
+# BDSTORE_USER=""
+
+# Optional tracing log filter (default: bdstore=info,tower_http=warn)
+# RUST_LOG="bdstore=info,tower_http=warn"
+
+# Log file path written by OpenRC start-stop-daemon
 BDSTORE_LOG="/var/log/bdstore.log"

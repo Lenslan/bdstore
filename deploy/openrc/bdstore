@@ -3,19 +3,24 @@
 name="bdstore"
 description="Content-addressed permanent file database over CloudDrive2 / Baidu Netdisk"
 
-: "${BDSTORE_LISTEN:=0.0.0.0:8080}"
+: "${BDSTORE_LISTEN:=127.0.0.1:8080}"
 : "${BDSTORE_STORAGE_DIR:=/mnt/baidu/bdstore}"
 : "${BDSTORE_DATA_DIR:=/var/lib/bdstore}"
 : "${BDSTORE_LOG:=/var/log/bdstore.log}"
 
-supervisor="supervise-daemon"
 command="/usr/local/bin/bdstore"
 command_args="serve"
+command_background="yes"
+if [ -n "${BDSTORE_USER:-}" ]; then
+    command_user="${BDSTORE_USER}"
+fi
 pidfile="/run/${RC_SVCNAME}.pid"
 output_log="${BDSTORE_LOG}"
 error_log="${BDSTORE_LOG}"
-respawn_delay=5
-respawn_max=0
+rc_ulimit="-n 4096"
+# Uses start-stop-daemon (default OpenRC launcher) so the full 45s graceful drain timeout
+# is honored across all Alpine OpenRC versions without premature SIGKILL.
+retry="SIGTERM/45/SIGKILL/5"
 
 depend() {
     need net
@@ -23,8 +28,13 @@ depend() {
 }
 
 start_pre() {
-    checkpath --directory --mode 0750 "${BDSTORE_DATA_DIR}"
-    checkpath --file --mode 0640 "${BDSTORE_LOG}"
+    if [ -n "${BDSTORE_USER:-}" ]; then
+        checkpath --directory --mode 0700 --owner "${BDSTORE_USER}" "${BDSTORE_DATA_DIR}"
+        checkpath --file --mode 0640 --owner "${BDSTORE_USER}" "${BDSTORE_LOG}"
+    else
+        checkpath --directory --mode 0700 "${BDSTORE_DATA_DIR}"
+        checkpath --file --mode 0640 "${BDSTORE_LOG}"
+    fi
 
     export BDSTORE_LISTEN
     export BDSTORE_STORAGE_DIR
@@ -46,6 +56,66 @@ start_pre() {
         export BDSTORE_MAX_UPLOAD_BYTES
     else
         unset BDSTORE_MAX_UPLOAD_BYTES
+    fi
+
+    if [ -n "${BDSTORE_MAX_STAGING_BYTES:-}" ]; then
+        export BDSTORE_MAX_STAGING_BYTES
+    else
+        unset BDSTORE_MAX_STAGING_BYTES
+    fi
+
+    if [ -n "${BDSTORE_MIN_FREE_DISK_BYTES:-}" ]; then
+        export BDSTORE_MIN_FREE_DISK_BYTES
+    else
+        unset BDSTORE_MIN_FREE_DISK_BYTES
+    fi
+
+    if [ -n "${BDSTORE_MAX_CONCURRENT_UPLOADS:-}" ]; then
+        export BDSTORE_MAX_CONCURRENT_UPLOADS
+    else
+        unset BDSTORE_MAX_CONCURRENT_UPLOADS
+    fi
+
+    if [ -n "${BDSTORE_MAX_CONCURRENT_DOWNLOADS:-}" ]; then
+        export BDSTORE_MAX_CONCURRENT_DOWNLOADS
+    else
+        unset BDSTORE_MAX_CONCURRENT_DOWNLOADS
+    fi
+
+    if [ -n "${BDSTORE_FUSE_TIMEOUT_SECS:-}" ]; then
+        export BDSTORE_FUSE_TIMEOUT_SECS
+    else
+        unset BDSTORE_FUSE_TIMEOUT_SECS
+    fi
+
+    if [ -n "${BDSTORE_FUSE_WORKERS:-}" ]; then
+        export BDSTORE_FUSE_WORKERS
+    else
+        unset BDSTORE_FUSE_WORKERS
+    fi
+
+    if [ -n "${BDSTORE_MAX_CONNECTIONS:-}" ]; then
+        export BDSTORE_MAX_CONNECTIONS
+    else
+        unset BDSTORE_MAX_CONNECTIONS
+    fi
+
+    if [ -n "${BDSTORE_CORS_ORIGINS:-}" ]; then
+        export BDSTORE_CORS_ORIGINS
+    else
+        unset BDSTORE_CORS_ORIGINS
+    fi
+
+    if [ -n "${BDSTORE_TRUST_PROXY_HEADERS:-}" ]; then
+        export BDSTORE_TRUST_PROXY_HEADERS
+    else
+        unset BDSTORE_TRUST_PROXY_HEADERS
+    fi
+
+    if [ -n "${BDSTORE_ALLOW_LOCAL_FS:-}" ]; then
+        export BDSTORE_ALLOW_LOCAL_FS
+    else
+        unset BDSTORE_ALLOW_LOCAL_FS
     fi
 
     if [ -n "${RUST_LOG:-}" ]; then

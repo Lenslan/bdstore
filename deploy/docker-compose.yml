@@ -28,7 +28,12 @@ services:
     devices:
       - /dev/fuse:/dev/fuse
     ports:
-      - "19798:19798"
+      - "${CLOUDDRIVE_BIND:-127.0.0.1}:${CLOUDDRIVE_PORT:-19798}:19798"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - ${CLOUDDRIVE_HOST_DIR:-/mnt/baidu}:/CloudNAS:shared
       - ${CLOUDDRIVE_CONFIG_DIR:-/var/lib/clouddrive/Config}:/Config
@@ -46,16 +51,33 @@ services:
       context: ..
     container_name: bdstore
     restart: unless-stopped
+    stop_grace_period: 45s
     depends_on:
       clouddrive:
         condition: service_healthy
     ports:
-      - "${BDSTORE_PORT:-8080}:8080"
+      - "${BDSTORE_BIND:-127.0.0.1}:${BDSTORE_PORT:-8080}:8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       BDSTORE_STORAGE_DIR: /mnt/baidu/${BDSTORE_SUBDIR:-bdstore}
       BDSTORE_DATA_DIR: /var/lib/bdstore
       BDSTORE_TOKEN: ${BDSTORE_TOKEN:-}
       BDSTORE_PUBLIC_URL: ${BDSTORE_PUBLIC_URL:-}
+      BDSTORE_MAX_UPLOAD_BYTES: ${BDSTORE_MAX_UPLOAD_BYTES:-}
+      BDSTORE_MAX_STAGING_BYTES: ${BDSTORE_MAX_STAGING_BYTES:-8589934592}
+      BDSTORE_MIN_FREE_DISK_BYTES: ${BDSTORE_MIN_FREE_DISK_BYTES:-268435456}
+      BDSTORE_MAX_CONCURRENT_UPLOADS: ${BDSTORE_MAX_CONCURRENT_UPLOADS:-8}
+      BDSTORE_MAX_CONCURRENT_DOWNLOADS: ${BDSTORE_MAX_CONCURRENT_DOWNLOADS:-64}
+      BDSTORE_FUSE_TIMEOUT_SECS: ${BDSTORE_FUSE_TIMEOUT_SECS:-60}
+      BDSTORE_FUSE_WORKERS: ${BDSTORE_FUSE_WORKERS:-24}
+      BDSTORE_MAX_CONNECTIONS: ${BDSTORE_MAX_CONNECTIONS:-512}
+      BDSTORE_CORS_ORIGINS: ${BDSTORE_CORS_ORIGINS:-}
+      BDSTORE_TRUST_PROXY_HEADERS: ${BDSTORE_TRUST_PROXY_HEADERS:-false}
+      BDSTORE_ALLOW_LOCAL_FS: ${BDSTORE_ALLOW_LOCAL_FS:-false}
     volumes:
       # 绑定与 CloudDrive2 相同的宿主机挂载目录（而非更深层子目录），
       # 并关闭 create_host_path + 启用 rslave，避免 bdstore 先启动时自动建目录把挂载点弄非空

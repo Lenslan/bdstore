@@ -136,9 +136,12 @@ install -m 0755 ./bdstore /usr/local/bin/bdstore
 
 ```sh
 install -m 0755 deploy/openrc/bdstore /etc/init.d/bdstore
-install -m 0640 deploy/openrc/bdstore.confd /etc/conf.d/bdstore
+install -m 0600 deploy/openrc/bdstore.confd /etc/conf.d/bdstore
+install -m 0644 deploy/logrotate/bdstore /etc/logrotate.d/bdstore
 
 # 按需编辑监听地址、存储路径、BDSTORE_PUBLIC_URL、BDSTORE_TOKEN 等
+# 注意：默认 BDSTORE_LISTEN="127.0.0.1:8080"（仅本机）；如需对外或经 Tailscale 直连，请调整监听地址并配置 BDSTORE_TOKEN
+# 若配置非 root 的 BDSTORE_USER，请先以该用户执行 `--init`（或对已有 data_dir 手动 chown）
 vi /etc/conf.d/bdstore
 
 # 加入默认运行级别并启动
@@ -167,29 +170,30 @@ cargo build --release
 
 #### 配置与常用命令
 
-配置默认服务端地址与可选 Token（保存在系统配置目录 `bdstore/config.toml`；优先级为 **CLI 参数 > 环境变量 `BDSTORE_URL` / `BDSTORE_TOKEN` > 配置文件**）：
+配置默认服务端地址、可选 Token 与自签 HTTPS 根证书（保存在系统配置目录 `bdstore/config.toml`；优先级为 **CLI 参数 > 环境变量 `BDSTORE_URL` / `BDSTORE_TOKEN` / `BDSTORE_CA_CERT` > 配置文件**）：
 
 ```sh
-# 保存配置
+# 保存配置（若使用自签/内网 CA 的 HTTPS，可附加 --ca-cert /path/to/ca.pem）
 bdstore config --server http://<alpine-tailscale>:8080 --token <可选>
 
-# 查看当前配置 / 清除 Token
+# 查看当前配置 / 清除 Token / 清除自定义 CA 证书
 bdstore config --show
 bdstore config --clear-token
+bdstore config --clear-ca-cert
 ```
 
 常用文件操作：
 
 ```sh
-# 上传文件并将永久直链复制到剪贴板（stdout 仅输出 URL，便于管道组合）
+# 上传文件并将永久直链复制到剪贴板（本地预算 SHA-256 支持零带宽秒传，并做端到端哈希校验；stdout 仅输出 URL，便于管道组合）
 bdstore put ./a.png --copy
 
 # 自定义保存文件名 / 输出短链 (/f/<hash>)
 bdstore put ./a.png --name diagram.png --short --copy
 
-# 按 SHA-256 哈希或完整 /f/<hash> 直链下载（默认使用服务端安全文件名）
+# 按 SHA-256 哈希或完整 /f/<hash> 直链下载（默认自动校验 SHA-256 且不覆盖已有同名文件，需覆盖加 --force）
 bdstore get <hash或URL>
-bdstore get <hash或URL> -o ./output.png
+bdstore get <hash或URL> -o ./output.png --force
 
 # 列出或按关键字检索文件
 bdstore ls
@@ -207,14 +211,21 @@ bdstore reindex
 在浏览器中直接打开 `http://<alpine-tailscale>:8080`：
 
 - 支持文件拖拽上传、点击选择上传、页面内 `Ctrl+V` 直接粘贴剪贴板图片上传；
-- 实时上传进度条与多文件队列；
+- 在 HTTPS 或 `localhost` 环境下，对 `<= 64 MiB` 文件自动在浏览器端计算 SHA-256 并走零带宽秒传预检；
+- 实时上传进度条、多文件队列与一键取消上传；
 - 列表搜索与分页浏览，支持一键复制永久直链与 Markdown 图片/链接语法；
-- 若服务端配置了 `--token` / `BDSTORE_TOKEN`，页面会自动提示输入 Bearer Token（保存在浏览器本地）。
+- 若服务端配置了 `--token` / `BDSTORE_TOKEN`，页面会自动提示输入 Bearer Token（保存在浏览器本地；若通过非本机明文 HTTP 访问将给出安全提示）。
 
 #### 平台与安全注意事项
 
-- **裸 X11 Linux 剪贴板说明**：在未运行剪贴板守护进程（如 `parcellite`、`clipit`、`copyq` 等）的纯 X11 Linux 环境下，`bdstore put --copy` 进程退出后 X11 剪贴板内容可能随之清空（X11 协议特性）。此类环境建议启用剪贴板管理器，或改用管道：`bdstore put ./a.png | xclip -selection clipboard`（Wayland 可用 `wl-copy`）。
-- **浏览器访问建议开启 Token**：服务端内置宽松 CORS 策略以方便脚本与 Web 集成；只要会通过浏览器访问服务端（即使在 Tailscale 内网），强烈建议配置 `--token` / `BDSTORE_TOKEN`，防止恶意网页利用浏览器发起跨站上传或删除请求。
+- **裸 X11 / Wayland Linux 剪贴板说明**：在未运行剪贴板守护进程（如 `parcellite`、`clipit`、`copyq`、`wl-clip-persist` 等）的 Linux 桌面环境下，`bdstore put --copy` 进程退出后剪贴板内容可能随之清空（X11/Wayland 协议特性）。此类环境建议启用剪贴板管理器，或改用管道：`bdstore put ./a.png | xclip -selection clipboard`（Wayland 可用 `wl-copy`）。
+- **浏览器访问与 CORS 说明**：服务端默认仅允许同源访问（不输出通配 CORS 头），如需跨源前端调用可通过 `--cors-origin` / `BDSTORE_CORS_ORIGINS` 显式配置白名单；同时只要服务暴露在非本机地址，强烈建议配置 `--token` / `BDSTORE_TOKEN`。
+- **本地磁盘、挂载与并发保护**：
+  - Linux 下不仅在 `--init` 时校验 `/proc/self/mountinfo` 拒绝本地文件系统，**运行期挂载探测同样会复查挂载点类型**（除非显式传入 `--allow-local-fs` / `--allow-root-device` 或设置 `BDSTORE_ALLOW_LOCAL_FS=true`），避免底层目录残留 `.bdstore-format` 导致掉挂载后误写本地盘。
+  - 服务端默认启用本地 `staging/` 总容量配额（`BDSTORE_MAX_STAGING_BYTES=8 GiB`，拷贝至 FUSE 后立即释放）、**宿主机本地分区最小剩余空间保护**（`BDSTORE_MIN_FREE_DISK_BYTES=256 MiB`，磁盘不足返回 `507 Insufficient Storage`）、读写分离的独立 FUSE 线程池与刷盘并发预留（防止公开下载或大文件刷盘饿死认证上传/删除）、单 IP 并发下载与 TCP 连接上限（IPv6 按 `/64` 归并）、FUSE 关闭队列过载熔断（`256` 阈值防 `EMFILE`）、并发上传/下载上限（`8 / 64`）、TCP 连接数上限（`512`）、HTTP/1 请求头读取超时（15s）以及上传/下载双侧最低传输速率防护（`16 KiB / 60s`），并通过 `--data-dir` 独占锁防止多实例误启动。
+  - **反向代理部署建议**：若部署在 Nginx / Caddy / Cloudflare 后方，请将 `bdstore` 仅监听在 `127.0.0.1` 或隔离的代理网络上，再显式配置 `BDSTORE_PUBLIC_URL` 与 `BDSTORE_TRUST_PROXY_HEADERS=true`（避免在共享内网/VPC 监听 `0.0.0.0` 时直接暴露代理头信任；CDN -> Nginx 场景建议在 Nginx 配置 `real_ip_header`），并将反代上传读取超时（如 Nginx `proxy_read_timeout`）调大至大文件写入 FUSE 所需时间。
+  - **CloudDrive2 异步上传说明**：若 CloudDrive2 开启本地上传缓存，FUSE 返回成功时文件可能仍在 CloudDrive2 后台队列上传至百度网盘；建议关注 CloudDrive2 队列状态与网盘单文件/空间配额，避免在队列未刷空前强制断电。
+  - OpenRC 原生部署默认绑定 `127.0.0.1:8080`、内置 `rc_ulimit="-n 4096"` 与 45s 优雅停机等待，已提供 `deploy/logrotate/bdstore` 日志轮转配置（`copytruncate` + `maxsize 20M`，Alpine 需确保已安装 `logrotate` 并启用 `crond`），支持可选 `BDSTORE_USER` 非 root 运行，默认日志级别为 `bdstore=info,tower_http=warn`；Docker Compose 模板已内置 `json-file` 日志轮转并默认仅绑定 `127.0.0.1`。
 
 ---
 
@@ -224,8 +235,8 @@ bdstore reindex
 
 | 路径 | 说明 |
 | --- | --- |
-| `GET /f/{sha256}` | 按 SHA-256 读取文件（内联展示） |
-| `GET /f/{sha256}/{filename}` | 带人类可读文件名的永久直链 |
+| `GET /f/{sha256}` | 按 SHA-256 读取文件（仅位图图片与音视频默认内联展示，其余如 PDF、txt、sh、HTML/SVG、源码、文档等均默认直接下载） |
+| `GET /f/{sha256}/{filename}` | 带人类可读文件名的永久直链（同上，非媒体类型默认直接下载） |
 | `HEAD /f/{sha256}` / `HEAD /f/{sha256}/{filename}` | 仅返回响应头（大小、MIME、ETag 等） |
 | `?download=1` | 附加查询参数强制以附件形式下载（`Content-Disposition: attachment`） |
 
@@ -260,8 +271,8 @@ curl -X PUT --data-binary @big.zip \
 | --- | --- |
 | `POST /api/files` | `multipart/form-data` 上传（表单字段名 `file`） |
 | `PUT /api/files/raw` | 原始请求体流式上传（通过 `X-Filename` 头指定文件名，支持 URL 编码） |
-| `GET /api/files` | 分页检索文件列表（参数：`q`、`limit` 默认 50 最大 200、`offset`） |
-| `GET /api/files/:hash` | 查询单个文件元数据与直链 |
+| `GET /api/files` | 分页检索文件列表（参数：`q` 最长 256 字节，支持 FTS5 文件名子串与哈希前缀匹配、`limit` 默认 50 最大 200、`offset`） |
+| `GET /api/files/:hash` | 查询单个文件元数据与直链（附加 `?verify=1` 时同步核验网盘 `.blob`/`.meta.json` 一致性，用于秒传预检） |
 | `DELETE /api/files/:hash` | 删除网盘对象与本地索引记录 |
 | `POST /api/reindex` | 触发后台全量扫描网盘 `.meta.json` 并重建 SQLite 索引 |
 | `GET /api/status` | 查询挂载状态、索引文件总数、总字节数与最近一次重建结果 |
