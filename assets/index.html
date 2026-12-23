@@ -392,7 +392,7 @@
     .progress-box {
       display: none;
       flex-direction: column;
-      gap: 6px;
+      gap: 10px;
       padding: 12px 14px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--border);
@@ -407,15 +407,17 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 12px;
+      flex-wrap: wrap;
+      gap: 8px 12px;
       font-size: 13px;
     }
 
     .progress-filename {
-      font-weight: 500;
+      font-weight: 600;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      min-width: 0;
     }
 
     .progress-pct {
@@ -438,6 +440,55 @@
       background: var(--accent);
       border-radius: 999px;
       transition: width 0.1s linear;
+    }
+
+    .active-uploads-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .active-upload-item {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .active-upload-item .progress-track {
+      height: 6px;
+    }
+
+    .active-upload-name {
+      font-size: 12px;
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+      flex: 1 1 160px;
+    }
+
+    .concurrency-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .concurrency-select {
+      padding: 3px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      cursor: pointer;
     }
 
     /* Upload results */
@@ -892,7 +943,7 @@
           <line x1="12" y1="3" x2="12" y2="15"></line>
         </svg>
         <div class="dropzone-title">拖拽文件到此处，点击选择文件，或按 <span class="kbd">Ctrl+V</span> 粘贴截图/文件</div>
-        <div class="dropzone-sub">支持多文件依次上传 · 基于 SHA-256 自动去重秒传 · 永久直链</div>
+        <div class="dropzone-sub">支持多文件并行上传 · 基于 SHA-256 自动去重秒传 · 永久直链</div>
       </div>
       <input id="fileInput" class="hidden-input" type="file" multiple>
 
@@ -900,13 +951,23 @@
         <div class="progress-meta">
           <span id="progressFilename" class="progress-filename">准备上传...</span>
           <div class="result-actions">
+            <label class="concurrency-label" for="concurrencySelect">
+              <span>并发</span>
+              <select id="concurrencySelect" class="concurrency-select" aria-label="并发上传数">
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="4" selected>4</option>
+                <option value="6">6</option>
+              </select>
+            </label>
             <span id="progressPct" class="progress-pct">0%</span>
-            <button id="cancelUploadBtn" class="btn btn-sm btn-danger" type="button">取消</button>
+            <button id="cancelUploadBtn" class="btn btn-sm btn-danger" type="button">全部取消</button>
           </div>
         </div>
         <div class="progress-track">
           <div id="progressFill" class="progress-fill"></div>
         </div>
+        <div id="activeUploadsList" class="active-uploads-list"></div>
       </div>
 
       <div id="resultsWrapper" class="results-wrapper">
@@ -948,6 +1009,8 @@
       'use strict';
 
       var TOKEN_KEY = 'bdstore_token';
+      var CONCURRENCY_KEY = 'bdstore_upload_concurrency';
+      var DEFAULT_UPLOAD_CONCURRENCY = 4;
       var PAGE_LIMIT = 30;
 
       var state = {
@@ -959,12 +1022,14 @@
         searchTimer: null,
         listRequestId: 0,
         uploadQueue: [],
+        activeTasks: [],
+        nextTaskId: 1,
         uploading: false,
-        activeUploadXhr: null,
-        activePrecheckController: null,
         uploadCancelEpoch: 0,
         uploadDoneCount: 0,
         uploadTotalCount: 0,
+        batchAnySuccess: false,
+        uploadConcurrency: DEFAULT_UPLOAD_CONCURRENCY,
         dragDepth: 0
       };
 
@@ -987,7 +1052,9 @@
         progressFilename: document.getElementById('progressFilename'),
         progressPct: document.getElementById('progressPct'),
         progressFill: document.getElementById('progressFill'),
+        concurrencySelect: document.getElementById('concurrencySelect'),
         cancelUploadBtn: document.getElementById('cancelUploadBtn'),
+        activeUploadsList: document.getElementById('activeUploadsList'),
         resultsWrapper: document.getElementById('resultsWrapper'),
         resultsList: document.getElementById('resultsList'),
         clearResultsBtn: document.getElementById('clearResultsBtn'),
@@ -1708,25 +1775,53 @@
         }
       }
 
+      function loadUploadConcurrency() {
+        try {
+          var saved = parseInt(localStorage.getItem(CONCURRENCY_KEY) || '', 10);
+          if (saved === 1 || saved === 2 || saved === 4 || saved === 6) {
+            state.uploadConcurrency = saved;
+          }
+        } catch (_) {
+          // ignore storage errors
+        }
+        if (el.concurrencySelect) {
+          el.concurrencySelect.value = String(state.uploadConcurrency);
+        }
+      }
+
+      function saveUploadConcurrency(value) {
+        var n = parseInt(value, 10);
+        if (n !== 1 && n !== 2 && n !== 4 && n !== 6) {
+          n = DEFAULT_UPLOAD_CONCURRENCY;
+        }
+        state.uploadConcurrency = n;
+        try {
+          localStorage.setItem(CONCURRENCY_KEY, String(n));
+        } catch (_) {
+          // ignore storage errors
+        }
+      }
+
       var CLIENT_HASH_MAX_BYTES = 64 * 1024 * 1024;
 
-      async function tryPrecheckDedupBrowser(file, cancelEpoch) {
+      async function tryPrecheckDedupBrowser(task) {
+        var file = task.file;
         if (!file || file.size > CLIENT_HASH_MAX_BYTES) {
-          return { hit: false, unauthorized: false, cancelled: false };
+          return { hit: false, unauthorized: false, cancelled: false, error: null };
         }
         if (!window.crypto || !window.crypto.subtle || typeof file.arrayBuffer !== 'function') {
-          return { hit: false, unauthorized: false, cancelled: false };
+          return { hit: false, unauthorized: false, cancelled: false, error: null };
         }
         var controller = typeof AbortController === 'function' ? new AbortController() : null;
-        state.activePrecheckController = controller;
+        task.precheckController = controller;
         try {
           var buf = await file.arrayBuffer();
-          if (cancelEpoch !== state.uploadCancelEpoch) {
-            return { hit: false, unauthorized: false, cancelled: true };
+          if (task.cancelled || task.cancelEpoch !== state.uploadCancelEpoch) {
+            return { hit: false, unauthorized: false, cancelled: true, error: null };
           }
           var digest = await window.crypto.subtle.digest('SHA-256', buf);
-          if (cancelEpoch !== state.uploadCancelEpoch) {
-            return { hit: false, unauthorized: false, cancelled: true };
+          if (task.cancelled || task.cancelEpoch !== state.uploadCancelEpoch) {
+            return { hit: false, unauthorized: false, cancelled: true, error: null };
           }
           var bytes = new Uint8Array(digest);
           var hex = '';
@@ -1741,30 +1836,35 @@
             fetchOpts.signal = controller.signal;
           }
           var res = await fetch('/api/files/' + hex + '?verify=1', fetchOpts);
-          if (cancelEpoch !== state.uploadCancelEpoch) {
-            return { hit: false, unauthorized: false, cancelled: true };
+          if (task.cancelled || task.cancelEpoch !== state.uploadCancelEpoch) {
+            return { hit: false, unauthorized: false, cancelled: true, error: null };
           }
           if (res.status === 401) {
-            return { hit: false, unauthorized: true, cancelled: false };
+            return { hit: false, unauthorized: true, cancelled: false, error: null };
           }
           if (res.status === 200) {
             var data = await parseJsonSafe(res);
             if (data && data.hash === hex && data.size === file.size) {
               data.deduplicated = true;
-              return { hit: true, unauthorized: false, cancelled: false, data: data };
+              return { hit: true, unauthorized: false, cancelled: false, error: null, data: data };
             }
           }
+          if (res.status === 429 || res.status >= 500) {
+            var errData = await parseJsonSafe(res);
+            var errMsg = (errData && errData.message) ? errData.message : ('上传失败（HTTP ' + res.status + '）');
+            return { hit: false, unauthorized: false, cancelled: false, error: errMsg };
+          }
         } catch (err) {
-          if (cancelEpoch !== state.uploadCancelEpoch || (err && err.name === 'AbortError')) {
-            return { hit: false, unauthorized: false, cancelled: true };
+          if (task.cancelled || task.cancelEpoch !== state.uploadCancelEpoch || (err && err.name === 'AbortError')) {
+            return { hit: false, unauthorized: false, cancelled: true, error: null };
           }
           // Fall back cleanly to standard upload if browser hashing or precheck fails.
         } finally {
-          if (state.activePrecheckController === controller) {
-            state.activePrecheckController = null;
+          if (task.precheckController === controller) {
+            task.precheckController = null;
           }
         }
-        return { hit: false, unauthorized: false, cancelled: false };
+        return { hit: false, unauthorized: false, cancelled: false, error: null };
       }
 
       function makePasteFilename(file) {
@@ -1795,40 +1895,168 @@
         return 'paste-' + stamp + '.' + ext;
       }
 
+      function updateOverallProgress() {
+        var total = state.uploadTotalCount;
+        var done = state.uploadDoneCount;
+        var active = state.activeTasks.length;
+        var queued = state.uploadQueue.length;
+        if (total <= 0) {
+          return;
+        }
+        var inFlightFraction = 0;
+        for (var i = 0; i < state.activeTasks.length; i += 1) {
+          inFlightFraction += (state.activeTasks[i].pct || 0) / 100;
+        }
+        var overallPct = Math.round(((done + inFlightFraction) / total) * 100);
+        overallPct = Math.max(0, Math.min(100, overallPct));
+
+        el.progressBox.classList.add('active');
+        var statusLabel = '上传进度：已完成 ' + done + ' / ' + total;
+        if (active > 0 || queued > 0) {
+          statusLabel += '（进行中 ' + active + (queued > 0 ? '，排队 ' + queued : '') + '）';
+        }
+        el.progressFilename.textContent = statusLabel;
+        el.progressPct.textContent = overallPct + '%';
+        el.progressFill.style.width = overallPct + '%';
+      }
+
+      function abortTask(task) {
+        if (!task || task.cancelled) {
+          return;
+        }
+        task.cancelled = true;
+        if (task.precheckController) {
+          try {
+            task.precheckController.abort();
+          } catch (_) {
+            // ignore
+          }
+        }
+        if (task.xhr) {
+          try {
+            task.xhr.abort();
+          } catch (_) {
+            // ignore
+          }
+        }
+      }
+
+      function abortAllUploads(silent) {
+        state.uploadCancelEpoch += 1;
+        var dropped = state.uploadQueue.length;
+        state.uploadQueue = [];
+        state.uploadTotalCount = Math.max(
+          state.uploadDoneCount + state.activeTasks.length,
+          state.uploadTotalCount - dropped
+        );
+        var snapshot = state.activeTasks.slice();
+        for (var i = 0; i < snapshot.length; i += 1) {
+          abortTask(snapshot[i]);
+        }
+        if (!silent) {
+          showToast('已取消全部上传');
+        }
+      }
+
+      function createActiveTaskRow(task) {
+        var row = document.createElement('div');
+        row.className = 'active-upload-item';
+
+        var meta = document.createElement('div');
+        meta.className = 'progress-meta';
+
+        var nameSpan = document.createElement('span');
+        nameSpan.className = 'active-upload-name';
+        nameSpan.textContent = '准备上传：' + task.name;
+        nameSpan.title = task.name;
+        meta.appendChild(nameSpan);
+
+        var right = document.createElement('div');
+        right.className = 'result-actions';
+
+        var pctSpan = document.createElement('span');
+        pctSpan.className = 'progress-pct';
+        pctSpan.textContent = '0%';
+        right.appendChild(pctSpan);
+
+        var cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'btn btn-sm btn-danger';
+        cancelBtn.textContent = '取消';
+        cancelBtn.addEventListener('click', function () {
+          abortTask(task);
+        });
+        right.appendChild(cancelBtn);
+
+        meta.appendChild(right);
+        row.appendChild(meta);
+
+        var track = document.createElement('div');
+        track.className = 'progress-track';
+        var fill = document.createElement('div');
+        fill.className = 'progress-fill';
+        track.appendChild(fill);
+        row.appendChild(track);
+
+        el.activeUploadsList.appendChild(row);
+        task.rowEl = row;
+        task.nameEl = nameSpan;
+        task.pctEl = pctSpan;
+        task.fillEl = fill;
+      }
+
+      function updateTaskProgress(task, stageLabel, pct, detail) {
+        var clamped = Math.max(0, Math.min(100, pct));
+        task.pct = clamped;
+        if (task.nameEl) {
+          task.nameEl.textContent = stageLabel + task.name;
+        }
+        if (task.pctEl) {
+          task.pctEl.textContent = detail ? (detail + ' · ' + clamped + '%') : (clamped + '%');
+        }
+        if (task.fillEl) {
+          task.fillEl.style.width = clamped + '%';
+        }
+        updateOverallProgress();
+      }
+
+      function removeActiveTask(task) {
+        if (task.rowEl && task.rowEl.parentNode) {
+          task.rowEl.parentNode.removeChild(task.rowEl);
+        }
+        var idx = state.activeTasks.indexOf(task);
+        if (idx !== -1) {
+          state.activeTasks.splice(idx, 1);
+        }
+      }
+
       function enqueueFiles(entries) {
         if (!entries || entries.length === 0) {
           return;
         }
         if (!state.uploading) {
+          state.uploading = true;
           state.uploadDoneCount = 0;
           state.uploadTotalCount = 0;
+          state.batchAnySuccess = false;
+          el.activeUploadsList.replaceChildren();
         }
         for (var i = 0; i < entries.length; i += 1) {
           state.uploadQueue.push(entries[i]);
           state.uploadTotalCount += 1;
         }
-        if (!state.uploading) {
-          processUploadQueue();
-        }
+        updateOverallProgress();
+        pumpUploadQueue();
       }
 
-      function updateProgress(label, pct, detail) {
-        el.progressBox.classList.add('active');
-        el.progressFilename.textContent = label;
-        el.progressPct.textContent = detail ? (detail + ' · ' + pct + '%') : (pct + '%');
-        el.progressFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
-      }
-
-      async function uploadSingleFile(entry, index, total) {
-        var file = entry.file;
-        var filename = entry.name || file.name || 'unnamed.bin';
-        var prefix = total > 1 ? '(' + index + '/' + total + ') ' : '';
-        var cancelEpoch = state.uploadCancelEpoch;
+      async function runUploadTask(task) {
+        var file = task.file;
+        var filename = task.name;
 
         if (window.crypto && window.crypto.subtle && file.size <= CLIENT_HASH_MAX_BYTES) {
-          updateProgress(prefix + '正在校验秒传：' + filename, 0, formatBytes(file.size));
-          var pre = await tryPrecheckDedupBrowser(file, cancelEpoch);
-          if (pre.cancelled || cancelEpoch !== state.uploadCancelEpoch) {
+          updateTaskProgress(task, '校验秒传：', 0, formatBytes(file.size));
+          var pre = await tryPrecheckDedupBrowser(task);
+          if (pre.cancelled || task.cancelled || task.cancelEpoch !== state.uploadCancelEpoch) {
             appendUploadErrorCard(filename, '上传已取消。');
             return { ok: false, unauthorized: false };
           }
@@ -1837,24 +2065,29 @@
             handleUnauthorized('上传文件');
             return { ok: false, unauthorized: true };
           }
+          if (pre.error) {
+            appendUploadErrorCard(filename, pre.error);
+            showToast(filename + ' 上传失败：' + pre.error, 'err');
+            return { ok: false, unauthorized: false };
+          }
           if (pre.hit && pre.data) {
-            updateProgress(prefix + '秒传命中：' + filename, 100, formatBytes(file.size));
+            updateTaskProgress(task, '秒传命中：', 100, formatBytes(file.size));
             appendUploadResultCard(pre.data);
             return { ok: true, unauthorized: false };
           }
         }
 
-        if (cancelEpoch !== state.uploadCancelEpoch) {
+        if (task.cancelled || task.cancelEpoch !== state.uploadCancelEpoch) {
           appendUploadErrorCard(filename, '上传已取消。');
           return { ok: false, unauthorized: false };
         }
 
         return new Promise(function (resolve) {
-          updateProgress(prefix + '正在上传：' + filename, 0, '0 B / ' + formatBytes(file.size));
+          updateTaskProgress(task, '正在上传：', 0, '0 B / ' + formatBytes(file.size));
 
           try {
             var xhr = new XMLHttpRequest();
-            state.activeUploadXhr = xhr;
+            task.xhr = xhr;
             xhr.open('POST', '/api/files', true);
             var token = getToken();
             if (token) {
@@ -1865,13 +2098,13 @@
               if (evt.lengthComputable && evt.total > 0) {
                 var pct = Math.round((evt.loaded / evt.total) * 100);
                 var detail = formatBytes(evt.loaded) + ' / ' + formatBytes(evt.total);
-                var stage = pct >= 100 ? '正在写入网盘并计算校验：' : '正在上传：';
-                updateProgress(prefix + stage + filename, pct, detail);
+                var stage = pct >= 100 ? '写入网盘：' : '正在上传：';
+                updateTaskProgress(task, stage, pct, detail);
               }
             };
 
             xhr.onload = function () {
-              state.activeUploadXhr = null;
+              task.xhr = null;
               var data = null;
               try {
                 data = JSON.parse(xhr.responseText);
@@ -1879,7 +2112,7 @@
                 data = null;
               }
               if ((xhr.status === 200 || xhr.status === 201) && data && typeof data.hash === 'string') {
-                updateProgress(prefix + '已完成：' + filename, 100, formatBytes(file.size));
+                updateTaskProgress(task, '已完成：', 100, formatBytes(file.size));
                 appendUploadResultCard(data);
                 resolve({ ok: true, unauthorized: false });
                 return;
@@ -1901,14 +2134,14 @@
             };
 
             xhr.onerror = function () {
-              state.activeUploadXhr = null;
+              task.xhr = null;
               appendUploadErrorCard(filename, '网络中断或连接服务端失败。');
               showToast(filename + ' 上传失败：网络错误', 'err');
               resolve({ ok: false, unauthorized: false });
             };
 
             xhr.onabort = function () {
-              state.activeUploadXhr = null;
+              task.xhr = null;
               appendUploadErrorCard(filename, '上传已取消。');
               resolve({ ok: false, unauthorized: false });
             };
@@ -1917,7 +2150,7 @@
             formData.append('file', file, filename);
             xhr.send(formData);
           } catch (err) {
-            state.activeUploadXhr = null;
+            task.xhr = null;
             var errText = (err && err.message) ? ('请求异常：' + err.message) : '请求初始化失败，请检查 Token 是否有效。';
             appendUploadErrorCard(filename, errText);
             showToast(filename + ' 上传失败：' + errText, 'err');
@@ -1926,35 +2159,70 @@
         });
       }
 
-      async function processUploadQueue() {
-        state.uploading = true;
-        var anySuccess = false;
-        try {
-          while (state.uploadQueue.length > 0) {
-            var next = state.uploadQueue.shift();
-            state.uploadDoneCount += 1;
-            var res = await uploadSingleFile(next, state.uploadDoneCount, state.uploadTotalCount);
-            if (res && res.ok) {
-              anySuccess = true;
-            }
-            if (res && res.unauthorized) {
-              state.uploadQueue = [];
-              break;
-            }
-          }
-        } finally {
-          state.uploading = false;
-          window.setTimeout(function () {
-            if (!state.uploading) {
-              el.progressBox.classList.remove('active');
-            }
-          }, 600);
-
-          if (anySuccess) {
-            loadFiles();
-            loadStatus(false);
-          }
+      function finishUploadBatchIfIdle() {
+        if (state.activeTasks.length > 0 || state.uploadQueue.length > 0) {
+          return;
         }
+        state.uploading = false;
+        var shouldRefresh = state.batchAnySuccess;
+        state.batchAnySuccess = false;
+        updateOverallProgress();
+        window.setTimeout(function () {
+          if (!state.uploading) {
+            el.progressBox.classList.remove('active');
+            el.activeUploadsList.replaceChildren();
+          }
+        }, 600);
+
+        if (shouldRefresh) {
+          loadFiles();
+          loadStatus(false);
+        }
+      }
+
+      function pumpUploadQueue() {
+        while (state.activeTasks.length < state.uploadConcurrency && state.uploadQueue.length > 0) {
+          var next = state.uploadQueue.shift();
+          var task = {
+            id: state.nextTaskId++,
+            file: next.file,
+            name: next.name || (next.file && next.file.name) || 'unnamed.bin',
+            pct: 0,
+            cancelled: false,
+            cancelEpoch: state.uploadCancelEpoch,
+            xhr: null,
+            precheckController: null,
+            rowEl: null,
+            nameEl: null,
+            pctEl: null,
+            fillEl: null
+          };
+          state.activeTasks.push(task);
+          createActiveTaskRow(task);
+          updateOverallProgress();
+
+          (function (t) {
+            runUploadTask(t)
+              .catch(function () {
+                appendUploadErrorCard(t.name, '上传任务异常中断。');
+                return { ok: false, unauthorized: false };
+              })
+              .then(function (res) {
+                removeActiveTask(t);
+                state.uploadDoneCount += 1;
+                if (res && res.ok) {
+                  state.batchAnySuccess = true;
+                }
+                if (res && res.unauthorized) {
+                  abortAllUploads(true);
+                }
+                updateOverallProgress();
+                pumpUploadQueue();
+                finishUploadBatchIfIdle();
+              });
+          })(task);
+        }
+        finishUploadBatchIfIdle();
       }
 
       // Event bindings
@@ -2103,16 +2371,18 @@
       });
 
       el.cancelUploadBtn.addEventListener('click', function () {
-        state.uploadCancelEpoch += 1;
-        state.uploadQueue = [];
-        if (state.activePrecheckController) {
-          state.activePrecheckController.abort();
-        }
-        if (state.activeUploadXhr) {
-          state.activeUploadXhr.abort();
-        }
-        showToast('已取消剩余上传');
+        abortAllUploads(false);
+        finishUploadBatchIfIdle();
       });
+
+      if (el.concurrencySelect) {
+        el.concurrencySelect.addEventListener('change', function () {
+          saveUploadConcurrency(el.concurrencySelect.value);
+          if (state.uploading) {
+            pumpUploadQueue();
+          }
+        });
+      }
 
       el.searchInput.addEventListener('input', function () {
         var val = el.searchInput.value.trim();
@@ -2163,6 +2433,7 @@
       });
 
       // Init
+      loadUploadConcurrency();
       updateTokenIndicator();
       renderStateBox('正在加载文件列表...', false);
       loadHealth().then(function () {
